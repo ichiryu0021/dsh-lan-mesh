@@ -18,19 +18,19 @@ DeepSeek Harness（DSH）的局域网对等协作插件：同一内网的电脑�
 
 `dsh plugin` 会把包安装到指定 profile（桌面版通常是 `desktop`，Web 版通常是 `web`；请换成你实际的 profile 名）。Windows PowerShell 如果找不到 `dsh`，把命令里的 `dsh` 换成 `dsh.cmd`。
 
-从 **npm** 安装：
+从 **npm** 安装（不固定版本，使用 npm 的 latest）：
 
 ```powershell
-dsh plugin --profile desktop add dsh-lan-mesh@0.3.2
+dsh plugin --profile desktop add dsh-lan-mesh
 ```
 
-从 **GitHub** 安装（固定到 v0.3.2 标签）：
+从 **GitHub** 安装（不固定标签，使用仓库默认分支最新提交）：
 
 ```powershell
-dsh plugin --profile desktop add github:ichiryu0021/dsh-lan-mesh#v0.3.2
+dsh plugin --profile desktop add github:ichiryu0021/dsh-lan-mesh
 ```
 
-安装后等待 Profile 重新组合；如果没有自动启用，在 DSH 的 **Plugins** 页面启用 **LAN Mesh**（或重启 DSH）。npm 包页面：https://www.npmjs.com/package/dsh-lan-mesh 。
+安装后等待 Profile 重新组合；如果没有自动启用，在 DSH 的 **Plugins** 页面启用 **LAN Mesh**（或重启 DSH）。更新时重新执行对应命令即可；npm 安装也可以在 **Plugins** 页面点 **Update**。npm 包页面：https://www.npmjs.com/package/dsh-lan-mesh 。
 
 ### 手动 ZIP 安装
 
