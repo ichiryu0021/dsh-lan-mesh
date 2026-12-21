@@ -14,10 +14,32 @@ DeepSeek Harness（DSH）的局域网对等协作插件：同一内网的电脑�
 
 ## 安装
 
-1. 下载 [release/dsh-lan-mesh-0.3.2.zip](release/dsh-lan-mesh-0.3.2.zip) 并解压，或在每台电脑克隆本仓库。
+### 用 DSH 命令安装（推荐）
+
+`dsh plugin` 会把包安装到指定 profile（桌面版通常是 `desktop`，Web 版通常是 `web`；请换成你实际的 profile 名）。Windows PowerShell 如果找不到 `dsh`，把命令里的 `dsh` 换成 `dsh.cmd`。
+
+从 **npm** 安装：
+
+```powershell
+dsh plugin --profile desktop add dsh-lan-mesh@0.3.2
+```
+
+从 **GitHub** 安装（固定到 v0.3.2 标签）：
+
+```powershell
+dsh plugin --profile desktop add github:ichiryu0021/dsh-lan-mesh#v0.3.2
+```
+
+安装后等待 Profile 重新组合；如果没有自动启用，在 DSH 的 **Plugins** 页面启用 **LAN Mesh**（或重启 DSH）。npm 包页面：https://www.npmjs.com/package/dsh-lan-mesh 。
+
+### 手动 ZIP 安装
+
+1. 下载 [GitHub Release v0.3.2 的 ZIP](https://github.com/ichiryu0021/dsh-lan-mesh/releases/download/v0.3.2/dsh-lan-mesh-0.3.2.zip)（或[仓库内 ZIP](release/dsh-lan-mesh-0.3.2.zip)）并解压。
 2. 在 DSH 打开 **Plugins → Add plugin**，选择解压出的 `dsh-lan-mesh` 目录（或本仓库目录）。
 3. 防火墙按需允许入站 TCP `47821`、UDP `47822`（仅可信局域网）；macOS 如弹出本地网络/防火墙提示请允许。可先运行 `check_network` 确认。
-4. npm 包地址：https://www.npmjs.com/package/dsh-lan-mesh 。也可运行 `npm pack dsh-lan-mesh@0.3.2` 获取发布包，解压后按同样方式选择插件目录。
+4. 也可运行 `npm pack dsh-lan-mesh@0.3.2` 获取 npm 发布包，解压后选择插件目录。
+
+Release 页面：https://github.com/ichiryu0021/dsh-lan-mesh/releases/tag/v0.3.2
 
 ## 快速开始
 
