@@ -1,6 +1,6 @@
 {
   "name": "dsh-lan-mesh",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Encrypted LAN collaboration for DeepSeek Harness: discover peers, share progress, hand off workspaces to remote agents, and pull code changes back.",

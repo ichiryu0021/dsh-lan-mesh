@@ -19,6 +19,10 @@ const ACTIONS = [
   'delegate',
   'message_session',
   'pull_project',
+  'git_host',
+  'git_clone',
+  'git_push',
+  'git_pull',
 ]
 
 const parameters = {
@@ -29,7 +33,7 @@ const parameters = {
     action: {
       type: 'string',
       enum: ACTIONS,
-      description: 'Operation to perform. status: local node, network, and cached peers. check_network: read-only LAN permission diagnostics — passphrase, LAN interfaces, TCP listener with authenticated loopback self-check, UDP discovery, OS firewall/app rules (Windows firewall snapshot, macOS Local Network guidance, basic Linux ufw/firewalld), peer reachability, and remediation commands; never changes firewall settings or requests elevation. set_secret: save a user-chosen shared group passphrase and start listening. forget_secret: remove the saved passphrase. add_peer: verify and remember a peer URL, then automatically register this node on the peer so one-sided manual pairing enables both directions (the peer must run 0.1.2+; UDP-discovered peers are already reciprocal). remove_peer: forget a peer (discovery will not re-add it until an explicit add_peer). refresh_peers/list_nodes: ping known nodes. list_sessions: inspect local/remote DSH sessions. report_progress: create or update a shared task. list_progress: aggregate tasks and remote agent jobs. sync_project: copy the current project snapshot to a peer workspace without starting an agent. delegate: sync, create/resume a session on the peer, and prompt its agent. message_session: send a follow-up prompt only to an existing peer session; it does NOT resync files. pull_project: bring peer workspace changes back with conflict protection.',
+      description: 'Operation to perform. status: local node, network, and cached peers. check_network: read-only LAN permission diagnostics — passphrase, interfaces, TCP listener self-check, UDP discovery, OS firewall/app rules, peer reachability and remediation; never changes firewall settings. set_secret/forget_secret: save a user-chosen shared passphrase and start listening / remove it and stop. add_peer/remove_peer/refresh_peers/list_nodes: manage and probe peers; add_peer also registers this node on the peer (reciprocal on 0.1.2+). list_sessions: inspect DSH sessions. report_progress/list_progress: shared tasks and remote job summaries. sync_project/delegate/message_session/pull_project: snapshot-based handoff and prompt workflow (message_session is prompt-only). git_host: initiator hosts its existing committed Git repo in a local bare repo and records its workspace. git_clone: joining peer creates its own local Git workspace from the initiator host. git_push/git_pull: push/fetch committed branches over encrypted bundles to/from the initiator host; fast-forward only, no snapshot overwrite. Use Git mode for simultaneous development; commit before push and merge locally before pushing a diverged branch.',
     },
     secret: {
       type: 'string',
@@ -43,7 +47,7 @@ const parameters = {
     },
     node: {
       type: 'string',
-      description: 'Peer selector: node name, nodeId, or URL. For list_sessions use "local" to request only this computer; omit it to aggregate all known nodes. Required for sync_project, delegate, message_session, and for pull_project unless projectId identifies the target.',
+      description: 'Peer selector: node name, nodeId, or URL. For list_sessions use "local" to request only this computer; omit it to aggregate all known nodes. Required for sync_project, delegate, message_session, git_clone, and for pull_project unless projectId identifies the target.',
     },
     taskId: {
       type: 'string',
@@ -73,17 +77,25 @@ const parameters = {
       type: 'string',
       description: 'Synced project id returned by sync_project or delegate. Recommended for pull_project; optional for report_progress.',
     },
+    repoId: {
+      type: 'string',
+      description: 'Git repository id returned by git_host. Optional for git_clone when the peer hosts one repo, and for git_push/git_pull when this node has one Git workspace.',
+    },
+    branch: {
+      type: 'string',
+      description: 'Git branch for git_clone (defaults to hosted default branch), git_push (defaults to current branch), or git_pull (defaults to current branch). Use platform-specific or feature branches for parallel development.',
+    },
     projectName: {
       type: 'string',
       description: 'Logical project name used for the remote folder/workspace; defaults to the source directory basename.',
     },
     sourceDir: {
       type: 'string',
-      description: 'Local project directory for sync_project, delegate, or pull_project. Relative paths resolve against the calling session working directory; omitted means that working directory.',
+      description: 'Local project directory for sync_project, delegate, pull_project, or git_host. Relative paths resolve against the calling session working directory; omitted means that working directory.',
     },
     targetDir: {
       type: 'string',
-      description: 'Absolute workspace directory on the peer for sync_project/delegate; omitted uses <remote home>/DSH-Mesh/<project>-<id>. Cannot be inside DSH_HOME. A project keeps its first targetDir on later syncs.',
+      description: 'Absolute directory: on the peer for sync_project/delegate, or locally for git_clone. Omitted uses the default workspace root. Cannot be inside DSH_HOME. A snapshot project keeps its first targetDir on later syncs.',
     },
     exclude: {
       type: 'array',
@@ -209,6 +221,25 @@ function describePull(result) {
   return result.message ? `${prefix} ${result.message}` : prefix
 }
 
+function describeGitHost(result) {
+  return `Git repo hosted: ${result.repoId} on branch ${result.branch} at ${result.head.slice(0, 12)}. Initiator workspace: ${result.workspacePath}. ${result.worktreeDirty ? 'Warning: uncommitted changes were not hosted.' : 'Working tree is clean.'} Joining peers can run git_clone with this node and repoId.`
+}
+
+function describeGitClone(result) {
+  return `Cloned ${result.repoId} from ${result.hostName} into ${result.workspacePath} on branch ${result.branch} at ${String(result.head ?? '').slice(0, 12)}. This is a local Git workspace; commit and use git_push/git_pull to exchange commits with the initiator.`
+}
+
+function describeGitPush(result) {
+  const head = `Git push ${result.status}: ${result.branch} at ${String(result.tip ?? '').slice(0, 12)} to ${result.hostName} (repo ${result.repoId}).`
+  const warning = result.worktreeDirty ? ' Uncommitted changes were not pushed; commit them first.' : ''
+  return `${head}${warning}`
+}
+
+function describeGitPull(result) {
+  const head = `Git pull ${result.status} for ${result.branch} in ${result.repoId}: local ${String(result.head ?? '').slice(0, 12)}, remote ${String(result.remoteSha ?? '').slice(0, 12)}.`
+  return result.message ? `${head} ${result.message}` : head
+}
+
 async function dispatch(service, args, exec, ctx) {
   await service.init()
   switch (args.action) {
@@ -304,6 +335,26 @@ async function dispatch(service, args, exec, ctx) {
       const result = await service.pullProject(args, cwd)
       return { summary: describePull(result), data: result }
     }
+    case 'git_host': {
+      const cwd = await resolveCwd(ctx, exec)
+      const result = await service.gitHost(args, cwd)
+      return { summary: describeGitHost(result), data: result }
+    }
+    case 'git_clone': {
+      const cwd = await resolveCwd(ctx, exec)
+      const result = await service.gitClone(args, cwd)
+      return { summary: describeGitClone(result), data: result }
+    }
+    case 'git_push': {
+      const cwd = await resolveCwd(ctx, exec)
+      const result = await service.gitPush(args, cwd)
+      return { summary: describeGitPush(result), data: result }
+    }
+    case 'git_pull': {
+      const cwd = await resolveCwd(ctx, exec)
+      const result = await service.gitPull(args, cwd)
+      return { summary: describeGitPull(result), data: result }
+    }
     default:
       throw new Error(`Unsupported LAN Mesh action: ${String(args.action)}`)
   }
@@ -311,13 +362,14 @@ async function dispatch(service, args, exec, ctx) {
 
 /** Create the host-only tool and its service. Exported for tests. */
 export function createLanMesh(ctx, config = {}, options = {}) {
-  const service = new MeshService({ ctx, config, version: options.version ?? '0.1.2' })
+  const service = new MeshService({ ctx, config, version: options.version ?? '0.2.0' })
   const tool = {
     name: 'lan_mesh',
     description: [
       'Encrypted peer-to-peer LAN collaboration for DeepSeek Harness. All nodes are equal: the same bundle and actions let any node initiate or receive; install once on each participating DSH computer, with no master/slave or separate sender/receiver plugin.',
       '当用户说“局域网协作”“内网互通”“把项目交给另一台电脑/Mac 构建”“查看进度”“继续指导远端会话”或“拉回改动”时使用；先用 status 或 check_network 确认。所有节点须通过 set_secret 或 DSH_LAN_MESH_SECRET 设置相同的自定义口令（至少 12 字符）。同网 UDP 自动互相发现；add_peer 手动配对会自动反向登记（0.1.2+）。',
       'Handoff flow: delegate(node, prompt, sourceDir?) syncs the working tree, registers a remote DSH workspace, creates/resumes a session and prompts its agent. Track with list_progress; message_session only sends a prompt (resync via delegate with the same sessionId); pull_project(projectId) brings remote changes back. check_network is read-only diagnostics for interfaces, listener, firewall/local-network permission and peer reachability.',
+      'Simultaneous development flow uses ordinary Git with the initiator hosting a local bare repo: initiator runs git_host(sourceDir, branch?) once (repo must already have commits); peers run git_clone(node, repoId?, branch?) to create their own local workspaces. Commit locally, use git_push to send the committed branch to the initiator host and git_pull to fetch (fast-forward only; fetch-only when the branch is not current, worktree is dirty, or histories diverge). No GitHub/internet or SSH server is needed; Git bundles travel over the encrypted LAN Mesh channel and are limited by maxArchiveBytes. For diverged or non-fast-forward branches, merge/rebase locally with Git and push again.',
       'Snapshots exclude .git, dependencies/caches, symlinks, and credential-like files (.env, *.pem, ...), and use three-way conflict checks. If a result has status "conflict", stop, show paths to the user, explain prefer_source (incoming snapshot overwrites receiver after backup) vs prefer_target (receiver keeps its files), and get explicit confirmation before prefer_source. Prefer setting DSH_LAN_MESH_SECRET before launch; never repeat a passphrase in replies. Remote agents use the peer\'s model quota and permissions.',
     ].join(' '),
     parameters,

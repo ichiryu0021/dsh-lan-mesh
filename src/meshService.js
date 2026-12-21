@@ -19,6 +19,7 @@ import {
 } from './archive.js'
 import { applySnapshot } from './sync.js'
 import { inspectOsFirewall, listLanInterfaces } from './networkCheck.js'
+import { GitMode } from './gitMode.js'
 
 export const CREDENTIAL_KEY = 'dsh-lan-mesh/group'
 export const TASK_STATUSES = ['todo', 'in_progress', 'blocked', 'review', 'done']
@@ -226,7 +227,7 @@ function normalizeConfig(config = {}) {
 export class MeshService {
   constructor(options) {
     this.ctx = options.ctx
-    this.version = options.version ?? '0.1.2'
+    this.version = options.version ?? '0.2.0'
     this.platform = process.platform
     this.config = normalizeConfig(options.config ?? {})
     this.now = options.now ?? (() => Date.now())
@@ -245,6 +246,16 @@ export class MeshService {
     this.runtimePlatform = options.platform ?? process.platform
     this.osFirewallProbe = options.osFirewallProbe ?? inspectOsFirewall
     this.store = null
+    this.git = new GitMode({
+      service: this,
+      rpcToPeer: (peer, action, params, rpcOptions) => this.#rpcToPeer(peer, action, params, rpcOptions),
+      resolvePeer: (ref) => this.#resolvePeer(ref),
+      registerWorkspace: async (dir, title) => {
+        const registry = this.ctx?.get?.('workspaceRegistry')
+        if (!registry?.create) return null
+        return registry.create(dir, title)
+      },
+    })
   }
 
   get nodeId() {
@@ -274,6 +285,8 @@ export class MeshService {
       projects: {},
       jobs: {},
       blockedNodes: {},
+      gitRepos: {},
+      gitWorkspaces: {},
     })
     this.store = new JsonStore(path.join(cfg.dataDir, 'state.json'), defaults)
     const data = this.store.get()
@@ -980,6 +993,31 @@ export class MeshService {
     }
   }
 
+  async gitHost(args, cwd) {
+    await this.init()
+    this.#checkActive()
+    return this.git.host(args, cwd)
+  }
+
+  async gitClone(args, cwd) {
+    await this.init()
+    this.#checkActive()
+    const peer = this.#resolvePeer(args.node)
+    return this.git.clone(peer, args, cwd)
+  }
+
+  async gitPush(args, cwd) {
+    await this.init()
+    this.#checkActive()
+    return this.git.push(args, cwd)
+  }
+
+  async gitPull(args, cwd) {
+    await this.init()
+    this.#checkActive()
+    return this.git.pull(args, cwd)
+  }
+
   async handleRpc(action, params, meta) {
     if (this.disposed) throw new MeshError('node_stopping', 'This node is shutting down.')
     switch (action) {
@@ -1007,6 +1045,14 @@ export class MeshService {
         return this.#rpcProjectsPush(params, meta.nodeId)
       case 'projects.pull':
         return this.#rpcProjectsPull(params, meta.nodeId)
+      case 'git.repos':
+        return this.git.rpcRepos()
+      case 'git.repoInfo':
+        return this.git.rpcRepoInfo(params)
+      case 'git.bundle':
+        return this.git.rpcBundle(params)
+      case 'git.pushBundle':
+        return this.git.rpcPushBundle(params)
       default:
         throw new MeshError('unknown_action', `Unknown LAN Mesh RPC action: ${action}`)
     }
