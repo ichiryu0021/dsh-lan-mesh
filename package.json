@@ -1,16 +1,18 @@
 {
   "name": "dsh-lan-mesh",
-  "version": "0.2.0",
+  "version": "0.3.2",
   "private": true,
   "type": "module",
   "description": "Encrypted LAN collaboration for DeepSeek Harness: discover peers, share progress, hand off workspaces to remote agents, and pull code changes back.",
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
+    "client.js",
     "src",
     "cordis.patch.yml",
     "locale/*.json",
@@ -26,6 +28,11 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": []
     }
   }
 }

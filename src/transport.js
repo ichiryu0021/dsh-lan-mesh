@@ -94,6 +94,8 @@ export class MeshServer {
     this.host = options.host ?? '0.0.0.0'
     this.port = options.port ?? 47821
     this.keys = options.keys
+    this.resolvePeerKeys = options.resolvePeerKeys ?? (() => null)
+    this.handlePairing = options.handlePairing ?? null
     this.nodeId = options.nodeId
     this.handle = options.handle
     this.maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_REQUEST_BODY_BYTES
@@ -185,17 +187,34 @@ export class MeshServer {
       nodeId,
       bodyHash: sha256Hex(rawBody),
     }
-    if (!verifyRequest(this.keys, parts, signature)) return null
+    const candidates = []
+    if (this.keys) candidates.push(this.keys)
+    const peerKeys = this.resolvePeerKeys?.(nodeId)
+    if (peerKeys) candidates.push(peerKeys)
+    let matched = null
+    for (const candidate of candidates) {
+      if (verifyRequest(candidate, parts, signature)) { matched = candidate; break }
+    }
+    if (!matched) return null
     this.nonceCache.set(replayKey, now + this.maxSkewMs * 2)
-    return { nodeId, timestamp, nonce }
+    return { nodeId, timestamp, nonce, keys: matched }
   }
 
   async #handleHttp(req, res) {
-    let pathname
+    let url
     try {
-      pathname = new URL(req.url ?? '/', 'http://mesh.local').pathname
+      url = new URL(req.url ?? '/', 'http://mesh.local')
     } catch {
       sendPlain(res, 400, { error: 'bad_request' })
+      return
+    }
+    const pathname = url.pathname
+    if (pathname.startsWith('/pair/')) {
+      if (this.handlePairing) {
+        await this.handlePairing(req, res, url)
+      } else {
+        sendPlain(res, 404, { error: 'not_found' })
+      }
       return
     }
     if (req.method !== 'POST' || pathname !== RPC_PATH) {
@@ -223,7 +242,7 @@ export class MeshServer {
     try {
       let envelope
       try {
-        envelope = open(this.keys, rawBody, requestAad({
+        envelope = open(auth.keys, rawBody, requestAad({
           method: req.method,
           path: RPC_PATH,
           timestamp: String(auth.timestamp),
@@ -245,7 +264,7 @@ export class MeshServer {
     } catch (error) {
       responseValue = { ok: false, error: wireError(error) }
     }
-    const packet = seal(this.keys, responseValue, responseAad(auth.nonce))
+    const packet = seal(auth.keys, responseValue, responseAad(auth.nonce))
     res.writeHead(200, {
       'content-type': 'application/octet-stream',
       'content-length': packet.length,
@@ -420,6 +439,7 @@ export class Discovery {
     this.intervalMs = options.intervalMs ?? 15_000
     this.targets = options.targets ?? ipv4Broadcasts
     this.onBeacon = options.onBeacon ?? (() => {})
+    this.pairing = options.pairing ?? null
     this.onError = options.onError ?? (() => {})
     this.socket = null
     this.timer = null
@@ -455,13 +475,24 @@ export class Discovery {
       } catch {
         return
       }
-      const beacon = validateBeacon(this.keys, parsed)
-      if (!beacon || beacon.nodeId === this.node.nodeId) return
       const host = rinfo.address.includes(':') ? `[${rinfo.address}]` : rinfo.address
-      try {
-        this.onBeacon({ ...beacon, address: rinfo.address, url: `http://${host}:${beacon.port}` })
-      } catch (error) {
-        this.onError(error)
+      if (this.keys) {
+        const beacon = validateBeacon(this.keys, parsed)
+        if (beacon && beacon.nodeId !== this.node.nodeId) {
+          try {
+            this.onBeacon({ ...beacon, address: rinfo.address, url: `http://${host}:${beacon.port}` })
+          } catch (error) {
+            this.onError(error)
+          }
+        }
+      }
+      if (this.pairing && parsed?.kind === 'pair-announce') {
+        try {
+          const peer = this.pairing.accept(parsed, rinfo.address, `http://${host}:${parsed.port}`)
+          if (peer) this.pairing.onPeer(peer)
+        } catch (error) {
+          this.onError(error)
+        }
       }
     })
     socket.unref()
@@ -479,18 +510,22 @@ export class Discovery {
       this.onError(error)
       return
     }
-    let message
+    const packets = []
     try {
-      message = Buffer.from(JSON.stringify(makeBeacon(this.keys, this.node)), 'utf8')
-    } catch (error) {
-      this.onError(error)
-      return
-    }
+      if (this.keys) packets.push(makeBeacon(this.keys, this.node))
+      if (this.pairing?.make) {
+        const card = this.pairing.make()
+        if (card) packets.push(card)
+      }
+    } catch (error) { this.onError(error); return }
+    const messages = packets.map((packet) => Buffer.from(JSON.stringify(packet), 'utf8'))
     for (const target of targets ?? []) {
-      try {
-        this.socket.send(message, this.announcePort, target, () => {})
-      } catch (error) {
-        this.onError(error)
+      for (const message of messages) {
+        try {
+          this.socket.send(message, this.announcePort, target, () => {})
+        } catch (error) {
+          this.onError(error)
+        }
       }
     }
   }

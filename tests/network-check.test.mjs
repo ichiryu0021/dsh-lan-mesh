@@ -188,6 +188,7 @@ async function startForCheck(root, name, host, options = {}) {
       dataDir,
       workspaceRoot: path.join(root, `workspaces-${name}`),
       discovery: options.discovery ?? false,
+      pairing: false,
       ...(options.announcePort ? { announcePort: options.announcePort } : {}),
       ...(options.discovery ? { discoveryTargets: ['127.0.0.1'], announceMs: 60000 } : {}),
       host,

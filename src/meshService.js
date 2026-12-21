@@ -20,6 +20,7 @@ import {
 import { applySnapshot } from './sync.js'
 import { inspectOsFirewall, listLanInterfaces } from './networkCheck.js'
 import { GitMode } from './gitMode.js'
+import { PairingService } from './pairing.js'
 
 export const CREDENTIAL_KEY = 'dsh-lan-mesh/group'
 export const TASK_STATUSES = ['todo', 'in_progress', 'blocked', 'review', 'done']
@@ -207,6 +208,7 @@ function normalizeConfig(config = {}) {
     announcePort: intOption(config.announcePort, 47822, { min: 1, max: 65535 }),
     announceMs: intOption(config.announceMs, 15_000, { min: 100, max: 3_600_000 }),
     discovery: config.discovery !== false,
+    pairing: config.pairing !== false,
     discoveryTargets: Array.isArray(config.discoveryTargets) ? config.discoveryTargets.filter((item) => typeof item === 'string') : undefined,
     secretEnv: typeof config.secretEnv === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(config.secretEnv) ? config.secretEnv : DEFAULT_SECRET_ENV,
     dataDir,
@@ -227,7 +229,7 @@ function normalizeConfig(config = {}) {
 export class MeshService {
   constructor(options) {
     this.ctx = options.ctx
-    this.version = options.version ?? '0.2.0'
+    this.version = options.version ?? '0.3.2'
     this.platform = process.platform
     this.config = normalizeConfig(options.config ?? {})
     this.now = options.now ?? (() => Date.now())
@@ -255,6 +257,12 @@ export class MeshService {
         if (!registry?.create) return null
         return registry.create(dir, title)
       },
+    })
+    this.pairing = new PairingService({
+      service: this,
+      getUrls: () => this.#advertisedUrls(),
+      onPaired: (record) => this.registerPairedPeer(record),
+      onRevoked: (nodeId, record) => this.unregisterPairedPeer(nodeId, record),
     })
   }
 
@@ -287,6 +295,7 @@ export class MeshService {
       blockedNodes: {},
       gitRepos: {},
       gitWorkspaces: {},
+      pairedPeers: {},
     })
     this.store = new JsonStore(path.join(cfg.dataDir, 'state.json'), defaults)
     const data = this.store.get()
@@ -318,7 +327,8 @@ export class MeshService {
     }
 
     await this.#reloadSecret()
-    if (this.keys) await this.#startNetwork()
+    await this.pairing.init()
+    if (this.keys || (this.config.pairing && this.pairing.ready)) await this.#startNetwork()
     this.startupRefreshTimer = setTimeout(() => {
       void this.refreshPeers().catch(() => {})
     }, 400)
@@ -332,6 +342,7 @@ export class MeshService {
     this.startupRefreshTimer = null
     try { this.offSessionEvent?.() } catch {}
     this.offSessionEvent = null
+    await this.pairing.dispose()
     await this.#stopNetwork()
   }
 
@@ -374,12 +385,14 @@ export class MeshService {
 
   async #startNetwork() {
     await this.#stopNetwork()
-    if (!this.keys || this.disposed) return
+    if (this.disposed || (!this.keys && !(this.config.pairing && this.pairing.ready))) return
     const cfg = this.config
     const server = new MeshServer({
       host: cfg.host,
       port: cfg.port,
       keys: this.keys,
+      resolvePeerKeys: (nodeId) => this.pairing.keysFor(nodeId),
+      handlePairing: (req, res, url) => this.pairing.handleHttp(req, res, url),
       nodeId: this.nodeId,
       maxBodyBytes: cfg.maxPayloadBytes,
       handle: (action, params, meta) => this.handleRpc(action, params, meta),
@@ -399,6 +412,11 @@ export class MeshService {
       announcePort: cfg.announcePort,
       intervalMs: cfg.announceMs,
       keys: this.keys,
+      pairing: this.config.pairing && this.pairing.ready ? {
+        make: () => this.pairing.makeAnnounce(),
+        accept: (raw, address, url) => this.pairing.acceptAnnounce(raw, address, url),
+        onPeer: () => {},
+      } : null,
       node: {
         nodeId: this.nodeId,
         name: this.nodeName,
@@ -465,6 +483,43 @@ export class MeshService {
     }
   }
 
+  registerPairedPeer(record) {
+    const now = this.now()
+    this.store.update((state) => {
+      const existing = state.peers[record.nodeId]
+      state.peers[record.nodeId] = {
+        ...(existing ?? {}),
+        nodeId: record.nodeId,
+        name: cleanName(record.name, 'DSH peer'),
+        platform: record.platform ?? existing?.platform ?? 'unknown',
+        arch: record.arch ?? existing?.arch ?? null,
+        port: record.port ?? existing?.port ?? null,
+        url: record.url ?? existing?.url ?? null,
+        manual: false,
+        paired: true,
+        source: existing?.source === 'manual' || existing?.source === 'discovery' ? existing.source : 'paired',
+        online: true,
+        lastSeen: now,
+        lastCheckedAt: now,
+        addedAt: existing?.addedAt ?? now,
+        lastError: null,
+      }
+    })
+  }
+
+  unregisterPairedPeer(nodeId, record) {
+    this.store.update((state) => {
+      const peer = state.peers[nodeId]
+      if (!peer) return
+      if (peer.source === 'paired' && !peer.manual) delete state.peers[nodeId]
+      else {
+        peer.paired = false
+        peer.online = false
+        peer.lastError = { code: 'pair_revoked', message: 'Approval pairing was revoked locally.' }
+      }
+    })
+  }
+
   async setSecret(secret) {
     await this.init()
     if (typeof secret !== 'string' || secret.length < 12) {
@@ -493,7 +548,7 @@ export class MeshService {
       throw new MeshError('credentials_unavailable', 'The credentials service is unavailable; the saved passphrase could not be removed.')
     }
     await this.#reloadSecret()
-    if (this.keys) await this.#startNetwork()
+    if (this.keys || (this.config.pairing && this.pairing.ready)) await this.#startNetwork()
     else await this.#stopNetwork()
     return {
       removed: true,
@@ -542,6 +597,14 @@ export class MeshService {
         error: this.discoveryError,
       },
       credentialsError: this.credentialsError,
+      pairing: {
+        enabled: this.config.pairing,
+        identityReady: this.pairing.ready,
+        identityError: this.pairing.identityError,
+        incomingPending: [...this.pairing.incoming.values()].filter((item) => item.status === 'pending').length,
+        outgoingPending: this.pairing.outgoing.size,
+        pairedCount: Object.keys(data.pairedPeers ?? {}).length,
+      },
       peers: this.listKnownPeers(),
       counts: {
         peers: Object.keys(data.peers).length,
@@ -714,9 +777,12 @@ export class MeshService {
   }
 
   async #rpcUrl(url, action, params = {}, options = {}) {
-    this.#requireKeys()
+    const keys = options.keys ?? this.keys
+    if (!keys) {
+      throw new MeshError('authentication_unavailable', 'No paired-peer link or shared group passphrase is available for this connection. Pair the devices or set a passphrase first.')
+    }
     return rpcCall({
-      keys: this.keys,
+      keys,
       selfNodeId: this.nodeId,
       url,
       action,
@@ -727,14 +793,18 @@ export class MeshService {
   }
 
   async #rpcToPeer(peer, action, params = {}, options = {}) {
-    return this.#rpcUrl(peer.url, action, params, options)
+    const pairedKeys = this.pairing.keysFor(peer.nodeId)
+    return this.#rpcUrl(peer.url, action, params, { ...options, keys: pairedKeys ?? this.keys })
   }
 
   async #pingPeerById(nodeId, timeoutMs) {
     const peer = this.store.get().peers[nodeId]
     if (!peer) return null
     try {
-      const info = await this.#rpcUrl(peer.url, 'info', {}, { timeoutMs: timeoutMs ?? this.config.rpcTimeoutMs })
+      const info = await this.#rpcUrl(peer.url, 'info', {}, {
+        timeoutMs: timeoutMs ?? this.config.rpcTimeoutMs,
+        keys: this.pairing.keysFor(nodeId) ?? this.keys,
+      })
       return this.#markPeerResult(nodeId, { ok: true, info }, peer.url)
     } catch (error) {
       return this.#markPeerResult(nodeId, { ok: false, error: errorSummary(error) }, peer.url)
@@ -743,7 +813,6 @@ export class MeshService {
 
   async refreshPeers() {
     await this.init()
-    this.#requireKeys()
     const state = this.store.get()
     const peerIds = Object.keys(state.peers)
     const mappedUrls = new Set(Object.values(state.peers).map((peer) => peer.url))
@@ -779,7 +848,7 @@ export class MeshService {
 
   listKnownPeers() {
     const now = this.now()
-    const networkActive = Boolean(this.keys && this.server)
+    const networkActive = Boolean(this.server)
     return Object.values(this.store.get().peers)
       .map((peer) => summarizePeer({ ...peer, online: Boolean(peer.online && networkActive) }, now))
       .sort((a, b) => a.name.localeCompare(b.name))
@@ -812,7 +881,7 @@ export class MeshService {
 
   async listNodes() {
     await this.init()
-    if (this.keys) await this.refreshPeers()
+    if (this.server) await this.refreshPeers()
     return {
       local: this.status().node,
       peers: this.listKnownPeers(),
@@ -842,8 +911,10 @@ export class MeshService {
 
     if (this.keys) {
       addCheck('passphrase', 'Shared group passphrase', 'pass', `Configured via ${this.secretSource}.`, { secretSource: this.secretSource })
+    } else if (cfg.pairing && this.pairing.ready) {
+      addCheck('passphrase', 'Shared group passphrase', 'info', 'No legacy group passphrase is set; approval pairing is available. Use the LAN Mesh panel to approve devices, or set a passphrase for the optional legacy mode.', { secretSource: null })
     } else {
-      addCheck('passphrase', 'Shared group passphrase', 'fail', 'No group passphrase is configured, so the LAN listener and discovery are not running.', { secretSource: null })
+      addCheck('passphrase', 'Shared group passphrase', 'fail', 'Neither approval pairing nor a group passphrase is available.', { secretSource: null })
       addRemediation('passphrase', 'Configure the shared passphrase', [
         `Recommended: launch DSH with the same ${cfg.secretEnv} value on every participating computer.`,
         'Alternatively call lan_mesh with action "set_secret"; the passphrase will appear in the tool call record, so use a dedicated non-production value and never repeat it in replies.',
@@ -858,7 +929,7 @@ export class MeshService {
     }
 
     let loopback = null
-    if (this.server && this.port && this.keys) {
+    if (this.server && this.port) {
       const host = cfg.host.toLowerCase()
       const probeHost = host === '0.0.0.0'
         ? '127.0.0.1'
@@ -867,16 +938,20 @@ export class MeshService {
           : host.includes(':') && !host.startsWith('[') ? `[${cfg.host}]` : cfg.host
       const url = `http://${probeHost}:${this.port}`
       try {
-        const info = await rpcCall({ keys: this.keys, selfNodeId: this.nodeId, url, action: 'info', params: {}, timeoutMs: Math.min(cfg.rpcTimeoutMs, 2500), maxResponseBytes: cfg.maxPayloadBytes })
-        loopback = { url, ok: info?.nodeId === this.nodeId, returnedNodeId: info?.nodeId ?? null }
+        if (this.keys) {
+          const info = await rpcCall({ keys: this.keys, selfNodeId: this.nodeId, url, action: 'info', params: {}, timeoutMs: Math.min(cfg.rpcTimeoutMs, 2500), maxResponseBytes: cfg.maxPayloadBytes })
+          loopback = { url, ok: info?.nodeId === this.nodeId, returnedNodeId: info?.nodeId ?? null }
+        } else {
+          const response = await fetch(`${url}/pair/v1/identity`, { signal: AbortSignal.timeout(Math.min(cfg.rpcTimeoutMs, 2500)), redirect: 'error' })
+          const info = response.ok ? await response.json() : null
+          loopback = { url, ok: info?.ok === true && info?.identity?.nodeId === this.nodeId, returnedNodeId: info?.identity?.nodeId ?? null }
+        }
       } catch (error) {
         loopback = { url, ok: false, error: errorSummary(error) }
       }
     }
     const loopbackHost = ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(cfg.host.toLowerCase())
-    if (!this.keys) {
-      addCheck('tcp_listener', 'TCP listener', 'fail', 'Not listening because no group passphrase is configured.', { port: null, host: cfg.host })
-    } else if (!this.server || !this.port) {
+    if (!this.server || !this.port) {
       addCheck('tcp_listener', 'TCP listener', 'fail', `The RPC server is not running${this.networkError ? `: ${this.networkError.message}` : '.'}`, { port: null, host: cfg.host, error: this.networkError })
       addRemediation('tcp_listener', 'Start the LAN listener', [
         `Check that port ${cfg.port} is not occupied by another process and that "host" in plugin config is valid.`,
@@ -898,8 +973,6 @@ export class MeshService {
     if (!cfg.discovery) {
       addCheck('udp_discovery', 'UDP discovery', 'warn', 'UDP broadcast discovery is disabled in plugin config; peers must be added manually with add_peer.', { enabled: false, running: false, announcePort: udpPort })
       addRemediation('udp_discovery', 'Optional: enable automatic discovery', ['Set plugin config "discovery" to true and reload DSH, or keep it disabled and add peer URLs with add_peer.'])
-    } else if (!this.keys) {
-      addCheck('udp_discovery', 'UDP discovery', 'warn', 'Discovery is not running because no group passphrase is configured; automatic discovery is optional and manual TCP peers can be used after pairing.', { enabled: true, running: false, announcePort: udpPort })
     } else if (this.discovery) {
       addCheck('udp_discovery', 'UDP discovery', 'pass', `The UDP discovery socket is bound on port ${udpPort}. Broadcast is sent to local IPv4 networks; inbound UDP permission depends on the firewall check below.`, { enabled: true, running: true, announcePort: udpPort, ports: interfaces.map((item) => ({ name: item.name, broadcast: item.broadcast })) })
     } else {
@@ -957,7 +1030,7 @@ export class MeshService {
     const counts = { pass: 0, warn: 0, fail: 0, info: 0 }
     for (const check of checks) counts[check.status] = (counts[check.status] ?? 0) + 1
     let overall = 'ready'
-    if (!this.keys) overall = 'not_configured'
+    if (!this.keys && !(cfg.pairing && this.pairing.ready)) overall = 'not_configured'
     else if (counts.fail > 0) overall = 'blocked'
     else if (counts.warn > 0) overall = 'warnings'
     else if (firewallStatus !== 'pass' && onlinePeers.length === 0) overall = 'warnings'
@@ -997,6 +1070,42 @@ export class MeshService {
     await this.init()
     this.#checkActive()
     return this.git.host(args, cwd)
+  }
+
+  async requestPairing(ref) {
+    await this.init()
+    return this.pairing.request(ref)
+  }
+
+  async pairingState() {
+    await this.init()
+    const state = await this.pairing.snapshot()
+    try {
+      const graph = this.ctx?.get?.('clientModules')?.graph?.()
+      const entry = graph?.entries?.find((item) => item.id === 'dsh-lan-mesh')
+      state.client = entry
+        ? { registered: true, id: entry.id, url: entry.url, rev: entry.rev, immediately: entry.immediately ?? null }
+        : { registered: false, entryCount: graph?.entries?.length ?? null }
+    } catch (error) {
+      state.client = { registered: false, error: errorSummary(error).message }
+    }
+    return state
+  }
+
+  async approvePairing(requestId) {
+    await this.init()
+    const record = this.pairing.approve(requestId)
+    return { status: 'paired', nodeId: record.nodeId, name: record.name, platform: record.platform }
+  }
+
+  async rejectPairing(requestId) {
+    await this.init()
+    return this.pairing.reject(requestId)
+  }
+
+  async revokePairing(nodeId) {
+    await this.init()
+    return this.pairing.revoke(nodeId)
   }
 
   async gitClone(args, cwd) {
@@ -1381,7 +1490,6 @@ export class MeshService {
 
   #checkActive() {
     if (this.disposed) throw new MeshError('node_stopping', 'The LAN Mesh service is shutting down.')
-    this.#requireKeys()
   }
 
   async #realDirectory(cwd, requested) {

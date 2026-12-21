@@ -26,6 +26,7 @@ test('Cordis entry registers lan_mesh and its tool actions drive the service', a
       dataDir: path.join(root, 'data'),
       workspaceRoot: path.join(root, 'workspaces'),
       discovery: false,
+      pairing: false,
       host: '127.0.0.1',
       port: 0,
     })
@@ -39,7 +40,7 @@ test('Cordis entry registers lan_mesh and its tool actions drive the service', a
     assert.equal(registered.parameters.properties.action.enum.includes('git_clone'), true)
     assert.equal(registered.parameters.properties.action.enum.includes('git_push'), true)
     assert.equal(registered.parameters.properties.action.enum.includes('git_pull'), true)
-    assert.match(registered.parameters.properties.action.description, /check_network: read-only LAN permission diagnostics/)
+    assert.match(registered.parameters.properties.action.description, /check_network: read-only LAN diagnostics/)
     assert.deepEqual(registered.parameters.properties.onConflict.enum, ['abort', 'prefer_source', 'prefer_target'])
     assert.match(registered.parameters.properties.onConflict.description, /Never choose prefer_source automatically/)
     assert.equal(typeof registered.output.render, 'function')

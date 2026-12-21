@@ -46,6 +46,7 @@ async function startNode(root, name, platform) {
       dataDir,
       workspaceRoot: path.join(root, `workspaces-${name}`),
       discovery: false,
+      pairing: false,
       host: '127.0.0.1',
       port: 0,
       rpcTimeoutMs: 5000,

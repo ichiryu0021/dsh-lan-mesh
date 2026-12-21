@@ -48,6 +48,7 @@ export class JsonStore {
       blockedNodes: loaded?.blockedNodes && typeof loaded.blockedNodes === 'object' ? loaded.blockedNodes : {},
       gitRepos: loaded?.gitRepos && typeof loaded.gitRepos === 'object' ? loaded.gitRepos : {},
       gitWorkspaces: loaded?.gitWorkspaces && typeof loaded.gitWorkspaces === 'object' ? loaded.gitWorkspaces : {},
+      pairedPeers: loaded?.pairedPeers && typeof loaded.pairedPeers === 'object' ? loaded.pairedPeers : {},
     }
   }
 

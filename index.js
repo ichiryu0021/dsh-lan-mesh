@@ -23,6 +23,8 @@ const ACTIONS = [
   'git_clone',
   'git_push',
   'git_pull',
+  'pair_request',
+  'pair_status',
 ]
 
 const parameters = {
@@ -33,7 +35,7 @@ const parameters = {
     action: {
       type: 'string',
       enum: ACTIONS,
-      description: 'Operation to perform. status: local node, network, and cached peers. check_network: read-only LAN permission diagnostics — passphrase, interfaces, TCP listener self-check, UDP discovery, OS firewall/app rules, peer reachability and remediation; never changes firewall settings. set_secret/forget_secret: save a user-chosen shared passphrase and start listening / remove it and stop. add_peer/remove_peer/refresh_peers/list_nodes: manage and probe peers; add_peer also registers this node on the peer (reciprocal on 0.1.2+). list_sessions: inspect DSH sessions. report_progress/list_progress: shared tasks and remote job summaries. sync_project/delegate/message_session/pull_project: snapshot-based handoff and prompt workflow (message_session is prompt-only). git_host: initiator hosts its existing committed Git repo in a local bare repo and records its workspace. git_clone: joining peer creates its own local Git workspace from the initiator host. git_push/git_pull: push/fetch committed branches over encrypted bundles to/from the initiator host; fast-forward only, no snapshot overwrite. Use Git mode for simultaneous development; commit before push and merge locally before pushing a diverged branch.',
+      description: 'Operation to perform. status: local node, network, cached peers, pairing summary. check_network: read-only LAN diagnostics (interfaces, listener, discovery, OS firewall/local-network permissions, peer reachability); never changes firewall settings. pair_request: send a Bluetooth-style pairing request to a discovered device name/id or URL; the user on the other computer must approve it in the LAN Mesh sidebar panel (never approve pairing by tool). pair_status: read-only pairing snapshot (incoming/outgoing pending requests, paired devices, discovered devices). set_secret/forget_secret: optional legacy shared passphrase; approval pairing works without it. add_peer/remove_peer/refresh_peers/list_nodes: legacy/manual peer directory (paired devices are added automatically). list_sessions, report_progress/list_progress: sessions, tasks and job summaries. sync_project/delegate/message_session/pull_project: snapshot handoff workflow (message_session is prompt-only). git_host/git_clone/git_push/git_pull: initiator-hosted local Git branches over encrypted bundles, fast-forward only. All nodes are equal peers; use Git mode for simultaneous development.',
     },
     secret: {
       type: 'string',
@@ -166,7 +168,11 @@ function describeStatus(status) {
     `Passphrase: ${status.secretConfigured ? `configured via ${status.secretSource}` : 'not configured'}.`,
     `Peers: ${online}/${status.peers.length} online. Shared tasks: ${status.counts.tasks}; synced projects: ${status.counts.projects}; jobs: ${status.counts.jobs}.`,
   ]
-  if (!status.secretConfigured) lines.push('Next: call lan_mesh action "set_secret" with a shared 12+ character passphrase on every computer.')
+  if (!status.secretConfigured) {
+    lines.push(status.pairing?.identityReady
+      ? 'Next: open the LAN Mesh (设备配对) panel in the sidebar to request or approve pairing; a shared passphrase is optional legacy mode.'
+      : 'Next: enable the LAN Mesh pairing panel or set a shared 12+ character passphrase on every computer.')
+  }
   return lines.join('\n')
 }
 
@@ -238,6 +244,12 @@ function describeGitPush(result) {
 function describeGitPull(result) {
   const head = `Git pull ${result.status} for ${result.branch} in ${result.repoId}: local ${String(result.head ?? '').slice(0, 12)}, remote ${String(result.remoteSha ?? '').slice(0, 12)}.`
   return result.message ? `${head} ${result.message}` : head
+}
+
+function describePairing(result) {
+  if (result.status === 'pending') return `Pairing request sent. Confirm code ${result.sasCode} matches on ${result.target?.name ?? 'the other computer'}; the user there must open the LAN Mesh sidebar panel and click Allow. This tool cannot approve the request.`
+  const prefix = result.status ? `Pairing: ${result.status}` : (result.identityReady ? 'Pairing ready' : 'Pairing unavailable')
+  return `${prefix}. ${result.incoming?.length ?? 0} incoming request(s), ${result.outgoing?.length ?? 0} outgoing, ${result.paired?.length ?? 0} paired device(s).`
 }
 
 async function dispatch(service, args, exec, ctx) {
@@ -355,6 +367,14 @@ async function dispatch(service, args, exec, ctx) {
       const result = await service.gitPull(args, cwd)
       return { summary: describeGitPull(result), data: result }
     }
+    case 'pair_request': {
+      const result = await service.requestPairing(args.node)
+      return { summary: describePairing(result), data: result }
+    }
+    case 'pair_status': {
+      const result = await service.pairingState()
+      return { summary: describePairing(result), data: result }
+    }
     default:
       throw new Error(`Unsupported LAN Mesh action: ${String(args.action)}`)
   }
@@ -362,11 +382,12 @@ async function dispatch(service, args, exec, ctx) {
 
 /** Create the host-only tool and its service. Exported for tests. */
 export function createLanMesh(ctx, config = {}, options = {}) {
-  const service = new MeshService({ ctx, config, version: options.version ?? '0.2.0' })
+  const service = new MeshService({ ctx, config, version: options.version ?? '0.3.2' })
   const tool = {
     name: 'lan_mesh',
     description: [
       'Encrypted peer-to-peer LAN collaboration for DeepSeek Harness. All nodes are equal: the same bundle and actions let any node initiate or receive; install once on each participating DSH computer, with no master/slave or separate sender/receiver plugin.',
+      'Preferred authentication is Bluetooth-style approval pairing: run pair_request (or click Request in the LAN Mesh sidebar panel) toward a discovered device; the user on that device clicks Allow in the panel. Pairing derives per-device keys and needs no shared passphrase. Never try to approve pairing via a tool or ask the user to reveal a passphrase.',
       '当用户说“局域网协作”“内网互通”“把项目交给另一台电脑/Mac 构建”“查看进度”“继续指导远端会话”或“拉回改动”时使用；先用 status 或 check_network 确认。所有节点须通过 set_secret 或 DSH_LAN_MESH_SECRET 设置相同的自定义口令（至少 12 字符）。同网 UDP 自动互相发现；add_peer 手动配对会自动反向登记（0.1.2+）。',
       'Handoff flow: delegate(node, prompt, sourceDir?) syncs the working tree, registers a remote DSH workspace, creates/resumes a session and prompts its agent. Track with list_progress; message_session only sends a prompt (resync via delegate with the same sessionId); pull_project(projectId) brings remote changes back. check_network is read-only diagnostics for interfaces, listener, firewall/local-network permission and peer reachability.',
       'Simultaneous development flow uses ordinary Git with the initiator hosting a local bare repo: initiator runs git_host(sourceDir, branch?) once (repo must already have commits); peers run git_clone(node, repoId?, branch?) to create their own local workspaces. Commit locally, use git_push to send the committed branch to the initiator host and git_pull to fetch (fast-forward only; fetch-only when the branch is not current, worktree is dirty, or histories diverge). No GitHub/internet or SSH server is needed; Git bundles travel over the encrypted LAN Mesh channel and are limited by maxArchiveBytes. For diverged or non-fast-forward branches, merge/rebase locally with Git and push again.',
@@ -382,6 +403,74 @@ export function createLanMesh(ctx, config = {}, options = {}) {
   return { service, tool }
 }
 
+function sendUiJson(res, status, payload) {
+  if (res.writableEnded) return
+  const body = Buffer.from(JSON.stringify(payload), 'utf8')
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': body.length, 'cache-control': 'no-store' })
+  res.end(body)
+}
+
+async function readUiJson(req) {
+  const chunks = []
+  let total = 0
+  for await (const chunk of req) {
+    total += chunk.length
+    if (total > 32 * 1024) throw new Error('Request body is too large.')
+    chunks.push(chunk)
+  }
+  const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Expected a JSON object.')
+  return parsed
+}
+
+function registerPairingUiRoutes(ctx, service) {
+  const webServer = ctx.get?.('webServer')
+  if (!webServer?.register) return
+  const connection = ctx.get?.('connection')
+  const handle = (method, path, operation) => {
+    ctx.effect(() => webServer.register({
+      kind: 'exact',
+      path,
+      handler: async (req, res) => {
+        try {
+          const rejection = connection?.requestRejection?.(req)
+          if (rejection !== undefined) {
+            res.statusCode = rejection
+            res.end()
+            return
+          }
+          if (req.method !== method) {
+            res.setHeader('allow', method)
+            sendUiJson(res, 405, { ok: false, error: { code: 'method_not_allowed', message: `Use ${method}.` } })
+            return
+          }
+          const body = method === 'POST' ? await readUiJson(req) : {}
+          const value = await operation(body)
+          sendUiJson(res, 200, { ok: true, value })
+        } catch (error) {
+          const code = error?.code ?? 'ui_route_error'
+          const status = code === 'pair_request_not_found' || code === 'pair_not_found' ? 404 : code === 'already_paired' || code === 'pair_identity_changed' ? 409 : 400
+          sendUiJson(res, status, { ok: false, error: { code: String(code), message: error instanceof Error ? error.message : String(error) } })
+        }
+      },
+    }), `lan-mesh: ${method} ${path}`)
+  }
+  handle('GET', '/dsh-lan-mesh/state', async () => service.pairingState())
+  handle('POST', '/dsh-lan-mesh/request', async (body) => service.requestPairing(body.node ?? body.url))
+  handle('POST', '/dsh-lan-mesh/approve', async (body) => {
+    if (typeof body.requestId !== 'string') throw new Error('requestId is required.')
+    return service.approvePairing(body.requestId)
+  })
+  handle('POST', '/dsh-lan-mesh/reject', async (body) => {
+    if (typeof body.requestId !== 'string') throw new Error('requestId is required.')
+    return service.rejectPairing(body.requestId)
+  })
+  handle('POST', '/dsh-lan-mesh/revoke', async (body) => {
+    if (typeof body.nodeId !== 'string') throw new Error('nodeId is required.')
+    return service.revokePairing(body.nodeId)
+  })
+}
+
 /** Cordis Host plugin entry. */
 export function apply(ctx, config = {}) {
   const { service, tool } = createLanMesh(ctx, config)
@@ -394,4 +483,5 @@ export function apply(ctx, config = {}) {
       await service.dispose()
     }
   })
+  registerPairingUiRoutes(ctx, service)
 }

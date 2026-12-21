@@ -42,6 +42,7 @@ test('UDP discovery accepts only correctly signed beacons and adds the peer', as
       dataDir,
       workspaceRoot: path.join(root, 'workspaces'),
       discovery: true,
+      pairing: false,
       discoveryTargets: ['127.0.0.1'],
       announcePort,
       announceMs: 60_000,

@@ -23,6 +23,7 @@ async function startNode(root, name, platform, extraConfig = {}) {
       dataDir,
       workspaceRoot: path.join(root, `workspaces-${name.replaceAll(' ', '-')}`),
       discovery: false,
+      pairing: false,
       host: '127.0.0.1',
       port: 0,
       rpcTimeoutMs: 5000,
@@ -330,7 +331,7 @@ test('secret rotation, forgetting, and persistence keep the network state consis
     await node.service.forgetSecret()
     assert.equal(node.service.status().secretConfigured, false)
     assert.equal(node.service.status().network.running, false)
-    assert.equal(node.harness.credentials.records.size, 0)
+    assert.equal(node.harness.credentials.records.has('dsh-lan-mesh/group'), false)
     await node.service.dispose()
 
     // New service over the same data directory recovers the stable node identity.
