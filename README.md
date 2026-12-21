@@ -17,6 +17,7 @@ DeepSeek Harness（DSH）的局域网对等协作插件：同一内网的电脑�
 1. 下载 [release/dsh-lan-mesh-0.3.2.zip](release/dsh-lan-mesh-0.3.2.zip) 并解压，或在每台电脑克隆本仓库。
 2. 在 DSH 打开 **Plugins → Add plugin**，选择解压出的 `dsh-lan-mesh` 目录（或本仓库目录）。
 3. 防火墙按需允许入站 TCP `47821`、UDP `47822`（仅可信局域网）；macOS 如弹出本地网络/防火墙提示请允许。可先运行 `check_network` 确认。
+4. npm 包地址：https://www.npmjs.com/package/dsh-lan-mesh 。也可运行 `npm pack dsh-lan-mesh@0.3.2` 获取发布包，解压后按同样方式选择插件目录。
 
 ## 快速开始
 
