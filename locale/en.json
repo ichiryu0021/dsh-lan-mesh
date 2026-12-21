@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "LAN Mesh",
+    "description": "Encrypted peer-to-peer collaboration for DeepSeek Harness on one LAN. Any node can share progress, hand a workspace to another computer's agent, continue remote sessions, and pull changes back with conflict protection. Every computer installs this same bundle and uses the same user-chosen passphrase; add_peer registers both sides. Snapshots exclude Git metadata, dependencies, caches, symlinks, and credential-like files. Remote agents consume the peer's model quota. Not real-time sync or an internet relay."
+  }
+}
