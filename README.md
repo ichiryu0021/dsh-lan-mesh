@@ -122,4 +122,6 @@ node --test tests/*.test.mjs
 
 共 31 项测试：30 通过，1 项（Windows 非特权环境创建目录符号链接）跳过。覆盖加密与重放、归档与敏感文件过滤、三方冲突、网络检查、单侧配对、自动发现、双向委派与拉回，以及发起方托管 Git 的 clone、并行分支、push/pull、fast-forward、非快进拒绝和历史分叉检测。
 
-已在 Windows x64 与 macOS arm64 真机验证：自动发现、双向认证 RPC、插件远程自更新、`add_peer` 的 `mutual: true`、真实 `delegate` 工作区/会话创建、Mac 智能体写文件、`message_session` 续聊及两次 `pull_project` 拉回。v0.2.0 的 Git 模式已用两个模拟 DSH Host + 真实 Git 仓库完成自动化集成测试；尚未在物理 Mac 上做实机 Git 推送。尚未验证正式项目编译/签名/公证为 macOS 应用、开启 macOS 防火墙或跨 VLAN 场景。
+已在 Windows x64 与 macOS arm64 真机验证：自动发现、双向认证 RPC、插件远程自更新、`add_peer` 的 `mutual: true`、真实 `delegate` 工作区/会话创建、Mac 智能体写文件、`message_session` 续聊及两次 `pull_project` 拉回。
+
+v0.2.0 Git 模式也已在真机跑通：Windows 发起方 `git_host` 托管本机裸仓库；Mac 智能体用 `git_clone` 建立独立本地工作区，在 `mac/live-test` 分支提交并 `git_push`；Windows `git_pull` 取回该分支、本地 Git 合并后推送 `main`；Mac 切回 `main` 再 `git_pull` 快进到同一提交，并确认双方文件都在。临时测试口令与测试网络已清理；尚未验证正式项目编译/签名/公证为 macOS 应用、开启 macOS 防火墙或跨 VLAN 场景。
