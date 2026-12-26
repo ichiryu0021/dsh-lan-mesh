@@ -1,5 +1,6 @@
 import {
   createHash,
+  createHmac,
   createPrivateKey,
   createPublicKey,
   diffieHellman,
@@ -12,10 +13,31 @@ import {
 } from 'node:crypto'
 import { MeshError } from './errors.js'
 import { normalizePeerUrl } from './transport.js'
+import { anchorLabel, anchorsMatch } from './accountAnchor.js'
 
 export const IDENTITY_CREDENTIAL_KEY = 'dsh-lan-mesh/identity'
 const PAIR_REQUEST_TTL = 5 * 60 * 1000
 const TOUCH_TTL = 120_000
+const AUTO_SWEEP_MS = 10_000
+const AUTO_WINDOW_MS = 10 * 60 * 1000
+const AUTO_MAX_APPROVALS = 8
+const ACCOUNT_REFRESH_MS = 60_000
+
+/** Same-account pairing is only trusted on addresses that cannot be reached from the internet. */
+export function isPrivateAddress(value) {
+  const ip = String(value ?? '').replace(/^\[|\]$/g, '').replace(/^::ffff:/i, '').toLowerCase()
+  if (!ip) return false
+  if (ip === '::1' || ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('fe80:')) return true
+  if (ip.startsWith('127.')) return true
+  if (ip.startsWith('10.') || ip.startsWith('192.168.')) return true
+  if (ip.startsWith('169.254.')) return true
+  const cgp = /^172\.(\d{1,3})\./.exec(ip)
+  if (cgp) {
+    const second = Number(cgp[1])
+    return second >= 16 && second <= 31
+  }
+  return false
+}
 
 function keyObjectFromPublic(b64, type) {
   return createPublicKey({ key: Buffer.from(b64, 'base64'), format: 'der', type: 'spki' })
@@ -72,6 +94,26 @@ function decisionMessage(input) {
     input.toEphemeralPublicKey,
     input.toNonce,
   ])
+}
+
+/**
+ * Proves knowledge of the account anchor without ever transmitting it: the tag
+ * is an HMAC keyed by the anchor and bound to this node's identity, so an
+ * eavesdropper cannot replay it for a different node and a peer only matches if
+ * both sides derived the anchor from the same DeepSeek account id.
+ *
+ * Kept out of `canonicalCard` so v0.3.2 nodes still verify cards carrying it.
+ */
+function anchorTagFor(anchor, nodeId, publicKey) {
+  if (typeof anchor !== 'string' || !anchor) return null
+  let key
+  try { key = Buffer.from(anchor, 'base64url') } catch { return null }
+  if (key.length < 16) return null
+  return createHmac('sha256', key)
+    .update(JSON.stringify(['dsh-lan-mesh/anchor-tag/v1', nodeId, publicKey]))
+    .digest()
+    .subarray(0, 16)
+    .toString('base64url')
 }
 
 function sasCode(requestId, fromEph, toEph, fromNonce, toNonce) {
@@ -147,22 +189,30 @@ async function httpJson(url, options = {}) {
   return body
 }
 
-/**
- * Passwordless, approval-based pairing. Each node holds a persistent Ed25519
- * identity; a short-lived X25519 exchange creates a per-pair link key only
- * after the receiving user clicks Allow. No shared passphrase is required.
- */
 export class PairingService {
-  constructor({ service, getUrls, onPaired, onRevoked }) {
+  /**
+   * Passwordless pairing. Each node holds a persistent Ed25519 identity and a
+   * short-lived X25519 exchange creates a per-pair link key. Approval is the
+   * human path; when `autoPair` is on and both nodes carry the same DeepSeek
+   * account anchor, the exchange completes without a click.
+   */
+  constructor({ service, getUrls, onPaired, onRevoked, getAccount, autoPair = true }) {
     this.service = service
     this.getUrls = getUrls
     this.onPaired = onPaired
     this.onRevoked = onRevoked
+    this.getAccount = typeof getAccount === 'function' ? getAccount : null
+    this.autoPair = autoPair === true
     this.identity = null
     this.identityError = null
     this.incoming = new Map()
     this.outgoing = new Map()
     this.discovered = new Map()
+    this.account = { status: 'unknown', anchor: null, error: null, at: 0 }
+    this.accountPending = null
+    this.autoApprovals = []
+    this.autoInitiated = new Map()
+    this.autoSweepAt = 0
     this.recent = []
     this.pollTimer = null
     this.polling = false
@@ -175,8 +225,12 @@ export class PairingService {
 
   async init() {
     await this.#loadIdentity()
+    await this.refreshAccount(true).catch(() => {})
     if (this.identity && !this.pollTimer) {
-      this.pollTimer = setInterval(() => { void this.#pollOutgoing().catch(() => {}) }, 1500)
+      this.pollTimer = setInterval(() => {
+        void this.#pollOutgoing().catch(() => {})
+        void this.#autoTick().catch(() => {})
+      }, 1500)
       this.pollTimer.unref?.()
     }
   }
@@ -234,6 +288,59 @@ export class PairingService {
 
   get ready() { return Boolean(this.identity) }
 
+  /**
+   * Read (and cache) the DeepSeek account anchor. A missing account service or a
+   * signed-out user is normal: pairing simply stays manual.
+   */
+  async refreshAccount(force = false) {
+    const now = Date.now()
+    if (!force && now - this.account.at < ACCOUNT_REFRESH_MS) return this.account
+    if (this.accountPending) return this.accountPending
+    if (!this.getAccount) {
+      this.account = { status: 'unavailable', anchor: null, error: null, at: now }
+      return this.account
+    }
+    this.accountPending = (async () => {
+      try {
+        const next = await this.getAccount()
+        this.account = {
+          status: typeof next?.status === 'string' ? next.status : (next?.anchor ? 'ready' : 'signed-out'),
+          anchor: typeof next?.anchor === 'string' ? next.anchor : null,
+          error: typeof next?.error === 'string' ? next.error : null,
+          at: Date.now(),
+        }
+      } catch (error) {
+        this.account = {
+          status: 'error',
+          anchor: this.account.anchor ?? null,
+          error: error instanceof Error ? error.message : String(error),
+          at: Date.now(),
+        }
+      } finally {
+        this.accountPending = null
+      }
+      return this.account
+    })()
+    return this.accountPending
+  }
+
+  /** Whether same-account pairing may skip the human approval click. */
+  get autoPairActive() {
+    return this.autoPair && this.identity !== null && Boolean(this.account.anchor)
+  }
+
+  /** Anchor label the panel can show without revealing the account id. */
+  get anchorLabel() {
+    return anchorLabel(this.account.anchor)
+  }
+
+  /** Verify a peer card's anchor tag against this node's own anchor. */
+  matchesAnchor(card) {
+    if (!this.account.anchor || typeof card?.anchorTag !== 'string' || !card.anchorTag) return false
+    const expected = anchorTagFor(this.account.anchor, card.nodeId, card.publicKey)
+    return Boolean(expected) && anchorsMatch(expected, card.anchorTag)
+  }
+
   #card(kind = 'pair-identity') {
     const card = {
       kind,
@@ -249,6 +356,8 @@ export class PairingService {
       nonce: randomBytes(12).toString('base64url'),
     }
     card.signature = sign(null, Buffer.from(canonicalCard(card)), this.identity.privateKey).toString('base64url')
+    const tag = anchorTagFor(this.account.anchor, card.nodeId, card.publicKey)
+    if (tag) card.anchorTag = tag
     return card
   }
 
@@ -312,6 +421,41 @@ export class PairingService {
     if (this.recent.length > 6) this.recent = this.recent.slice(-6)
   }
 
+  /** A node the user unpaired stays excluded from auto pairing until they act again. */
+  isAutoSuppressed(nodeId) {
+    return Boolean(this.data.autoSuppressed?.[nodeId])
+  }
+
+  #clearAutoSuppression(nodeId) {
+    if (!this.data.autoSuppressed?.[nodeId]) return
+    this.store.update((state) => {
+      if (state.autoSuppressed) delete state.autoSuppressed[nodeId]
+    })
+  }
+
+  #suppressAuto(nodeId) {
+    this.store.update((state) => {
+      if (!state.autoSuppressed) state.autoSuppressed = {}
+      state.autoSuppressed[nodeId] = Date.now()
+    })
+  }
+
+  /** Rate-limit automatic approvals so one window cannot hand out unlimited trust. */
+  #autoBudgetOk() {
+    const now = Date.now()
+    this.autoApprovals = this.autoApprovals.filter((at) => now - at < AUTO_WINDOW_MS)
+    if (this.autoApprovals.length >= AUTO_MAX_APPROVALS) return false
+    this.autoApprovals.push(now)
+    return true
+  }
+
+  hasOutgoingTo(nodeId) {
+    for (const item of this.outgoing.values()) {
+      if (item.target.nodeId === nodeId && Date.now() < item.expiresAt) return true
+    }
+    return false
+  }
+
   /** Receive `POST /pair/v1/request` from an initiator. */
   async handlePairRequest(body, sourceIp) {
     if (!this.identity) throw new MeshError('pairing_unavailable', this.identityError ?? 'Pairing identity is unavailable.')
@@ -363,8 +507,21 @@ export class PairingService {
       createdAt: now,
       expiresAt: now + PAIR_REQUEST_TTL,
       status: 'pending',
+      anchorMatch: this.matchesAnchor(from),
     }
     this.incoming.set(body.requestId, pending)
+    if (pending.anchorMatch && this.autoPairActive && isPrivateAddress(ip)
+      && !this.hasOutgoingTo(from.nodeId) && !this.isAutoSuppressed(from.nodeId) && this.#autoBudgetOk()) {
+      try {
+        this.approve(body.requestId, { auto: true })
+        const completed = this.incoming.get(body.requestId)
+        if (completed) {
+          return { ...this.#statusPayload(completed), autoApproved: true, pairedBy: 'account' }
+        }
+      } catch {
+        // Anything unexpected falls back to the human approval path.
+      }
+    }
     return { ok: true, requestId: body.requestId, sasCode: code, to: { identity: this.#card('pair-identity'), ephemeralPublicKey: toEphemeralPublicKey, nonce: toNonce } }
   }
 
@@ -396,7 +553,7 @@ export class PairingService {
   }
 
   /** User-only authority action, invoked only by the authenticated Client route. */
-  approve(requestId) {
+  approve(requestId, options = {}) {
     const pending = this.incoming.get(requestId)
     if (!pending) throw new MeshError('pair_request_not_found', 'No such pairing request.')
     if (pending.status === 'pending' && Date.now() > pending.expiresAt) {
@@ -440,6 +597,8 @@ export class PairingService {
       linkKey,
       pairedAt: now,
       lastSeen: now,
+      pairedBy: options.auto === true ? 'account' : 'approval',
+      accountAnchor: options.auto === true ? this.account.anchor : null,
     }
     this.store.update((state) => {
       if (!state.pairedPeers) state.pairedPeers = {}
@@ -447,8 +606,9 @@ export class PairingService {
     })
     pending.status = 'approved'
     pending.decisionSignature = sign(null, Buffer.from(decision), this.identity.privateKey).toString('base64url')
+    if (options.auto !== true) this.#clearAutoSuppression(from.nodeId)
     this.onPaired?.(record)
-    this.#remember('paired', from.name, 'approved')
+    this.#remember('paired', from.name, options.auto === true ? 'auto-approved' : 'approved')
     return record
   }
 
@@ -481,6 +641,7 @@ export class PairingService {
     this.store.update((state) => {
       if (state.pairedPeers) delete state.pairedPeers[nodeId]
     })
+    this.#suppressAuto(nodeId)
     this.onRevoked?.(nodeId, record)
     this.#remember('paired', record.name, 'revoked')
     return { revoked: true, nodeId, name: record.name }
@@ -516,10 +677,12 @@ export class PairingService {
     return { url, identity, expectedNodeId: identity.nodeId }
   }
 
-  async request(ref) {
+  async request(ref, options = {}) {
     if (!this.identity) throw new MeshError('pairing_unavailable', this.identityError ?? 'Pairing identity is unavailable.')
     const target = await this.#resolveTarget(ref)
     if (this.data.pairedPeers?.[target.identity.nodeId]) throw new MeshError('already_paired', `${target.identity.name} is already paired. Revoke the pairing in the LAN Mesh panel first to pair again.`)
+    const manual = options.manual !== false
+    if (manual) this.#clearAutoSuppression(target.identity.nodeId)
     for (const item of this.outgoing.values()) {
       if (item.target.nodeId === target.identity.nodeId && Date.now() < item.expiresAt) return this.#outgoingSummary(item)
     }
@@ -555,8 +718,74 @@ export class PairingService {
       createdAt,
       expiresAt: createdAt + PAIR_REQUEST_TTL,
     }
+    if (response.autoApproved === true) {
+      const record = this.#finalize(item, response)
+      this.#remember('pair', record.name, 'auto-approved')
+      return {
+        status: 'paired',
+        pairedBy: 'account',
+        nodeId: record.nodeId,
+        name: record.name,
+        url: record.url,
+        sasCode: code,
+        message: `${record.name} is signed into the same DeepSeek account, so pairing completed without a click.`,
+      }
+    }
     this.outgoing.set(requestId, item)
     return this.#outgoingSummary(item)
+  }
+
+  /** Complete the key exchange from an approval payload and store the per-device link key. */
+  #finalize(item, response) {
+    const to = response.to
+    const toIdentity = this.#verifyCard(to?.identity, 'pair-identity')
+    if (!toIdentity || toIdentity.nodeId !== item.target.nodeId || to.ephemeralPublicKey !== item.toEphemeralPublicKey || to.nonce !== item.toNonce) {
+      throw new MeshError('invalid_pair_response', 'Peer identity or key exchange fields changed during pairing.')
+    }
+    const signature = response.approval?.signature
+    if (typeof signature !== 'string') throw new MeshError('invalid_pair_response', 'Missing approval signature.')
+    const decision = decisionMessage({
+      decision: 'approved',
+      requestId: item.requestId,
+      fromNodeId: this.nodeId,
+      fromPublicKey: this.identity.publicKeyText,
+      fromEphemeralPublicKey: item.fromEphemeralPublicKey,
+      fromNonce: item.fromNonce,
+      toNodeId: item.target.nodeId,
+      toPublicKey: item.target.publicKey,
+      toEphemeralPublicKey: item.toEphemeralPublicKey,
+      toNonce: item.toNonce,
+    })
+    const ok = verify(null, Buffer.from(decision), keyObjectFromPublic(item.target.publicKey, 'ed25519'), Buffer.from(signature, 'base64url'))
+    if (!ok) throw new MeshError('invalid_pair_response', 'Approval signature did not verify.')
+    let shared
+    try {
+      shared = diffieHellman({ privateKey: item.ephemeralPrivateKey, publicKey: keyObjectFromPublic(item.toEphemeralPublicKey, 'x25519') })
+    } catch {
+      throw new MeshError('pair_exchange_failed', 'Could not complete the pairing key exchange.')
+    }
+    const linkKey = deriveLinkKey(shared, decision)
+    const now = Date.now()
+    const record = {
+      nodeId: item.target.nodeId,
+      name: item.target.name,
+      platform: item.target.platform,
+      arch: item.target.arch,
+      publicKey: item.target.publicKey,
+      url: item.target.url,
+      port: item.target.port,
+      linkKey,
+      pairedAt: now,
+      lastSeen: now,
+      pairedBy: response.pairedBy === 'account' ? 'account' : 'approval',
+      accountAnchor: response.pairedBy === 'account' ? this.account.anchor : null,
+    }
+    this.store.update((state) => {
+      if (!state.pairedPeers) state.pairedPeers = {}
+      state.pairedPeers[item.target.nodeId] = record
+    })
+    this.onPaired?.(record)
+    return record
   }
 
   #outgoingSummary(item) {
@@ -595,47 +824,9 @@ export class PairingService {
           continue
         }
         try {
-          const to = response.to
-          const toIdentity = this.#verifyCard(to?.identity, 'pair-identity')
-          if (!toIdentity || toIdentity.nodeId !== item.target.nodeId || to.ephemeralPublicKey !== item.toEphemeralPublicKey || to.nonce !== item.toNonce) throw new Error('Peer identity or key exchange fields changed.')
-          const signature = response.approval?.signature
-          if (typeof signature !== 'string') throw new Error('Missing approval signature.')
-          const decision = decisionMessage({
-            decision: 'approved',
-            requestId,
-            fromNodeId: this.nodeId,
-            fromPublicKey: this.identity.publicKeyText,
-            fromEphemeralPublicKey: item.fromEphemeralPublicKey,
-            fromNonce: item.fromNonce,
-            toNodeId: item.target.nodeId,
-            toPublicKey: item.target.publicKey,
-            toEphemeralPublicKey: item.toEphemeralPublicKey,
-            toNonce: item.toNonce,
-          })
-          const ok = verify(null, Buffer.from(decision), keyObjectFromPublic(item.target.publicKey, 'ed25519'), Buffer.from(signature, 'base64url'))
-          if (!ok) throw new Error('Approval signature did not verify.')
-          const shared = diffieHellman({ privateKey: item.ephemeralPrivateKey, publicKey: keyObjectFromPublic(item.toEphemeralPublicKey, 'x25519') })
-          const linkKey = deriveLinkKey(shared, decision)
-          const now = Date.now()
-          const record = {
-            nodeId: item.target.nodeId,
-            name: item.target.name,
-            platform: item.target.platform,
-            arch: item.target.arch,
-            publicKey: item.target.publicKey,
-            url: item.target.url,
-            port: item.target.port,
-            linkKey,
-            pairedAt: now,
-            lastSeen: now,
-          }
-          this.store.update((state) => {
-            if (!state.pairedPeers) state.pairedPeers = {}
-            state.pairedPeers[item.target.nodeId] = record
-          })
+          const record = this.#finalize(item, response)
           this.outgoing.delete(requestId)
-          this.onPaired?.(record)
-          this.#remember('paired', item.target.name, 'approved')
+          this.#remember('paired', record.name, response.pairedBy === 'account' ? 'auto-approved' : 'approved')
         } catch (error) {
           this.outgoing.delete(requestId)
           this.#remember('pair', item.target.name, error instanceof Error ? error.message : 'invalid approval')
@@ -644,6 +835,50 @@ export class PairingService {
     } finally {
       this.polling = false
     }
+  }
+
+  /**
+   * Same-account auto pairing on the initiating side. The lower node id starts
+   * the exchange so two nodes never pair twice in opposite directions, and each
+   * node is attempted on a cooldown instead of every announcement.
+   */
+  async #autoTick() {
+    if (!this.autoPair) return
+    const now = Date.now()
+    if (now < this.autoSweepAt) return
+    this.autoSweepAt = now + AUTO_SWEEP_MS
+    await this.refreshAccount().catch(() => {})
+    if (!this.autoPairActive) return
+    this.#prune()
+    const paired = this.data.pairedPeers ?? {}
+    for (const [nodeId, at] of [...this.autoInitiated]) {
+      if (now - at > 30 * 60 * 1000) this.autoInitiated.delete(nodeId)
+    }
+    for (const peer of [...this.discovered.values()]) {
+      if (peer.nodeId === this.nodeId || paired[peer.nodeId]) continue
+      if (this.hasOutgoingTo(peer.nodeId)) continue
+      if (this.isAutoSuppressed(peer.nodeId)) continue
+      if (this.nodeId >= peer.nodeId) continue
+      if (!this.matchesAnchor(peer)) continue
+      const host = (() => { try { return new URL(peer.url).hostname } catch { return '' } })()
+      if (!isPrivateAddress(host)) continue
+      const lastAttempt = this.autoInitiated.get(peer.nodeId) ?? 0
+      if (now - lastAttempt < 5 * 60 * 1000) continue
+      if (!this.#autoBudgetOk()) break
+      this.autoInitiated.set(peer.nodeId, now)
+      try {
+        const result = await this.request(peer.nodeId, { manual: false })
+        this.#remember('pair', peer.name, result.status === 'paired' ? 'auto-approved' : 'auto request pending')
+      } catch (error) {
+        this.#remember('pair', peer.name, error instanceof Error ? error.message : 'auto request failed')
+      }
+    }
+  }
+
+  /** Test seam: run one same-account sweep immediately. */
+  async autoSweepNow() {
+    this.autoSweepAt = 0
+    await this.#autoTick()
   }
 
   async handleHttp(req, res, url) {
@@ -688,6 +923,7 @@ export class PairingService {
       pairedAt: item.pairedAt,
       lastSeen: item.lastSeen ?? item.pairedAt,
       url: item.url ?? peers[item.nodeId]?.url ?? null,
+      pairedBy: item.pairedBy ?? 'approval',
       online: Boolean(peers[item.nodeId]?.online && (this.service.keys || this.service.server)),
     }))
     const incoming = [...this.incoming.values()]
@@ -696,17 +932,39 @@ export class PairingService {
         requestId: item.requestId,
         sasCode: item.sasCode,
         from: { nodeId: item.from.nodeId, name: item.from.name, platform: item.from.platform, arch: item.from.arch, ip: item.sourceIp },
+        sameAccount: Boolean(item.anchorMatch),
         createdAt: item.createdAt,
         expiresAt: item.expiresAt,
       }))
     const outgoing = [...this.outgoing.values()].filter((item) => item.expiresAt > now).map((item) => this.#outgoingSummary(item))
     const discovered = [...this.discovered.values()]
       .filter((item) => item.nodeId !== this.nodeId && !pairedPeers[item.nodeId])
-      .map((item) => ({ nodeId: item.nodeId, name: item.name, platform: item.platform, arch: item.arch, url: item.url, address: item.address, seenAt: item.seenAt }))
+      .map((item) => ({
+        nodeId: item.nodeId,
+        name: item.name,
+        platform: item.platform,
+        arch: item.arch,
+        url: item.url,
+        address: item.address,
+        seenAt: item.seenAt,
+        sameAccount: this.matchesAnchor(item),
+      }))
     return {
       pairingEnabled: true,
       identityReady: Boolean(this.identity),
       identityError: this.identityError,
+      account: {
+        status: this.account.status,
+        label: anchorLabel(this.account.anchor),
+        error: this.account.error,
+      },
+      autoPair: {
+        enabled: this.autoPair,
+        active: this.autoPairActive,
+        approvalsInWindow: this.autoApprovals.filter((at) => now - at < AUTO_WINDOW_MS).length,
+        limit: AUTO_MAX_APPROVALS,
+        suppressed: Object.keys(this.data.autoSuppressed ?? {}),
+      },
       node: this.identity ? { nodeId: this.nodeId, name: this.nodeName, platform: this.service.runtimePlatform, arch: process.arch, port: this.service.port ?? this.service.config.port } : null,
       legacy: { secretConfigured: Boolean(this.service.keys), networkRunning: Boolean(this.service.server), discoveryRunning: Boolean(this.service.discovery) },
       incoming,

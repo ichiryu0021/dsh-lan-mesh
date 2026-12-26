@@ -19,6 +19,23 @@ export class FakeHarness {
     return this[name]
   }
 
+  /** Pretend this node is signed into a DeepSeek account, as the account service reports it. */
+  signInAs(userId, deviceId) {
+    this.deepseekAccount = {
+      async getDeviceIdentity() {
+        return { deviceId: deviceId ?? `device-${userId}`, userId, osVersion: 'test' }
+      },
+      async getProfile() {
+        return { status: 'ready', value: { id: userId, name: 'Test User', contact: null } }
+      },
+    }
+    return this
+  }
+
+  signOut() {
+    this.deepseekAccount = null
+  }
+
   on(event, listener) {
     if (!this.listeners.has(event)) this.listeners.set(event, new Set())
     this.listeners.get(event).add(listener)

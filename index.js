@@ -247,9 +247,14 @@ function describeGitPull(result) {
 }
 
 function describePairing(result) {
+  if (result.status === 'paired') {
+    return result.message ?? `Paired with ${result.name ?? result.nodeId}.`
+  }
   if (result.status === 'pending') return `Pairing request sent. Confirm code ${result.sasCode} matches on ${result.target?.name ?? 'the other computer'}; the user there must open the LAN Mesh sidebar panel and click Allow. This tool cannot approve the request.`
   const prefix = result.status ? `Pairing: ${result.status}` : (result.identityReady ? 'Pairing ready' : 'Pairing unavailable')
-  return `${prefix}. ${result.incoming?.length ?? 0} incoming request(s), ${result.outgoing?.length ?? 0} outgoing, ${result.paired?.length ?? 0} paired device(s).`
+  const account = result.account?.status === 'ready' ? `account anchor ${result.account.label ?? 'ready'}` : `account anchor: ${result.account?.status ?? 'unknown'}`
+  const auto = result.autoPair?.enabled ? (result.autoPair?.active ? 'auto pairing on (same-account nodes pair without a click)' : 'auto pairing on but idle (no account anchor yet)') : 'auto pairing off (manual approval only)'
+  return `${prefix}. ${result.incoming?.length ?? 0} incoming request(s), ${result.outgoing?.length ?? 0} outgoing, ${result.paired?.length ?? 0} paired device(s). ${auto}; ${account}.`
 }
 
 async function dispatch(service, args, exec, ctx) {
@@ -382,12 +387,13 @@ async function dispatch(service, args, exec, ctx) {
 
 /** Create the host-only tool and its service. Exported for tests. */
 export function createLanMesh(ctx, config = {}, options = {}) {
-  const service = new MeshService({ ctx, config, version: options.version ?? '0.3.2' })
+  const service = new MeshService({ ctx, config, version: options.version ?? '0.3.3' })
   const tool = {
     name: 'lan_mesh',
     description: [
       'Encrypted peer-to-peer LAN collaboration for DeepSeek Harness. All nodes are equal: the same bundle and actions let any node initiate or receive; install once on each participating DSH computer, with no master/slave or separate sender/receiver plugin.',
       'Preferred authentication is Bluetooth-style approval pairing: run pair_request (or click Request in the LAN Mesh sidebar panel) toward a discovered device; the user on that device clicks Allow in the panel. Pairing derives per-device keys and needs no shared passphrase. Never try to approve pairing via a tool or ask the user to reveal a passphrase.',
+      'Same-account auto pairing (v0.3.3+): when both computers are signed into the same DeepSeek account, each node proves the shared account with an HMAC anchor tag that never transmits the account id, so pairing completes without a click over private-network addresses only. pair_status reports account.status plus autoPair state; a node that is signed out, on a different account, or reached over a non-private address still needs manual approval. Turning auto pairing on or off is a LAN Mesh panel action, not a tool action.',
       '当用户说“局域网协作”“内网互通”“把项目交给另一台电脑/Mac 构建”“查看进度”“继续指导远端会话”或“拉回改动”时使用；先用 status 或 check_network 确认。所有节点须通过 set_secret 或 DSH_LAN_MESH_SECRET 设置相同的自定义口令（至少 12 字符）。同网 UDP 自动互相发现；add_peer 手动配对会自动反向登记（0.1.2+）。',
       'Handoff flow: delegate(node, prompt, sourceDir?) syncs the working tree, registers a remote DSH workspace, creates/resumes a session and prompts its agent. Track with list_progress; message_session only sends a prompt (resync via delegate with the same sessionId); pull_project(projectId) brings remote changes back. check_network is read-only diagnostics for interfaces, listener, firewall/local-network permission and peer reachability.',
       'Simultaneous development flow uses ordinary Git with the initiator hosting a local bare repo: initiator runs git_host(sourceDir, branch?) once (repo must already have commits); peers run git_clone(node, repoId?, branch?) to create their own local workspaces. Commit locally, use git_push to send the committed branch to the initiator host and git_pull to fetch (fast-forward only; fetch-only when the branch is not current, worktree is dirty, or histories diverge). No GitHub/internet or SSH server is needed; Git bundles travel over the encrypted LAN Mesh channel and are limited by maxArchiveBytes. For diverged or non-fast-forward branches, merge/rebase locally with Git and push again.',
@@ -469,6 +475,7 @@ function registerPairingUiRoutes(ctx, service) {
     if (typeof body.nodeId !== 'string') throw new Error('nodeId is required.')
     return service.revokePairing(body.nodeId)
   })
+  handle('POST', '/dsh-lan-mesh/auto', async (body) => service.setAutoPair(body?.enabled !== false, body?.minutes))
 }
 
 /** Cordis Host plugin entry. */

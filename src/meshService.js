@@ -21,6 +21,8 @@ import { applySnapshot } from './sync.js'
 import { inspectOsFirewall, listLanInterfaces } from './networkCheck.js'
 import { GitMode } from './gitMode.js'
 import { PairingService } from './pairing.js'
+import { anchorLabel, readAccountAnchor } from './accountAnchor.js'
+import { isPrivateAddress } from './pairing.js'
 
 export const CREDENTIAL_KEY = 'dsh-lan-mesh/group'
 export const TASK_STATUSES = ['todo', 'in_progress', 'blocked', 'review', 'done']
@@ -209,6 +211,8 @@ function normalizeConfig(config = {}) {
     announceMs: intOption(config.announceMs, 15_000, { min: 100, max: 3_600_000 }),
     discovery: config.discovery !== false,
     pairing: config.pairing !== false,
+    // Same-account auto pairing is on by default; "off" restores click-to-allow only.
+    autoPair: config.autoPair === 'off' || config.autoPair === false ? 'off' : 'account',
     discoveryTargets: Array.isArray(config.discoveryTargets) ? config.discoveryTargets.filter((item) => typeof item === 'string') : undefined,
     secretEnv: typeof config.secretEnv === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(config.secretEnv) ? config.secretEnv : DEFAULT_SECRET_ENV,
     dataDir,
@@ -229,7 +233,7 @@ function normalizeConfig(config = {}) {
 export class MeshService {
   constructor(options) {
     this.ctx = options.ctx
-    this.version = options.version ?? '0.3.2'
+    this.version = options.version ?? '0.3.3'
     this.platform = process.platform
     this.config = normalizeConfig(options.config ?? {})
     this.now = options.now ?? (() => Date.now())
@@ -245,6 +249,8 @@ export class MeshService {
     this.disposed = false
     this.offSessionEvent = null
     this.startupRefreshTimer = null
+    this.autoPairTimer = null
+    this.autoPairPausedUntil = null
     this.runtimePlatform = options.platform ?? process.platform
     this.osFirewallProbe = options.osFirewallProbe ?? inspectOsFirewall
     this.store = null
@@ -263,6 +269,8 @@ export class MeshService {
       getUrls: () => this.#advertisedUrls(),
       onPaired: (record) => this.registerPairedPeer(record),
       onRevoked: (nodeId, record) => this.unregisterPairedPeer(nodeId, record),
+      autoPair: this.config.autoPair === 'account',
+      getAccount: () => this.readAccountAnchor(),
     })
   }
 
@@ -296,6 +304,7 @@ export class MeshService {
       gitRepos: {},
       gitWorkspaces: {},
       pairedPeers: {},
+      autoSuppressed: {},
     })
     this.store = new JsonStore(path.join(cfg.dataDir, 'state.json'), defaults)
     const data = this.store.get()
@@ -340,6 +349,8 @@ export class MeshService {
     this.disposed = true
     if (this.startupRefreshTimer) clearTimeout(this.startupRefreshTimer)
     this.startupRefreshTimer = null
+    if (this.autoPairTimer) clearTimeout(this.autoPairTimer)
+    this.autoPairTimer = null
     try { this.offSessionEvent?.() } catch {}
     this.offSessionEvent = null
     await this.pairing.dispose()
@@ -348,6 +359,11 @@ export class MeshService {
 
   #credentialService() {
     return this.ctx?.get?.('credentials') ?? null
+  }
+
+  /** DeepSeek account anchor used by same-account auto pairing. */
+  async readAccountAnchor() {
+    return readAccountAnchor(this.ctx, { version: this.version })
   }
 
   async #reloadSecret() {
@@ -604,6 +620,10 @@ export class MeshService {
         incomingPending: [...this.pairing.incoming.values()].filter((item) => item.status === 'pending').length,
         outgoingPending: this.pairing.outgoing.size,
         pairedCount: Object.keys(data.pairedPeers ?? {}).length,
+        autoPair: this.config.autoPair,
+        autoPairActive: this.pairing.autoPairActive,
+        accountStatus: this.pairing.account.status,
+        accountLabel: anchorLabel(this.pairing.account.anchor),
       },
       peers: this.listKnownPeers(),
       counts: {
@@ -928,6 +948,25 @@ export class MeshService {
       addRemediation('lan_interface', 'Connect to the LAN', ['Join a local network with a non-loopback IPv4 address, then run check_network again.'])
     }
 
+    const account = await this.pairing.refreshAccount(true).catch(() => this.pairing.account)
+    const autoPair = cfg.autoPair
+    const autoData = { autoPair, accountStatus: account.status, accountLabel: anchorLabel(account.anchor) }
+    if (autoPair === 'off') {
+      addCheck('account_anchor', 'DeepSeek account anchor', 'info', 'Same-account auto pairing is disabled by config, so every pairing waits for a click in the panel.', autoData)
+    } else if (account.status === 'ready') {
+      addCheck('account_anchor', 'DeepSeek account anchor', 'pass', `Auto pairing is anchored to account ${anchorLabel(account.anchor)}. A discovered node signed into the same DeepSeek account pairs itself without a click, but only over private-network addresses.`, autoData)
+    } else if (account.status === 'unavailable') {
+      addCheck('account_anchor', 'DeepSeek account anchor', 'info', 'The DSH account service is not mounted in this profile, so auto pairing has nothing to anchor on. Approval pairing still works.', autoData)
+    } else if (account.status === 'signed-out') {
+      addCheck('account_anchor', 'DeepSeek account anchor', 'info', 'No DeepSeek account is signed in on this computer, so auto pairing stays idle. Manual approval still works.', autoData)
+      addRemediation('account_anchor', 'Sign into the same DeepSeek account', [
+        'Sign into the same DeepSeek account on every computer that should pair automatically, then open the LAN Mesh panel once so the profile id is read.',
+        'Devices on the same account pair without a click; different accounts still need the confirmation code.',
+      ])
+    } else {
+      addCheck('account_anchor', 'DeepSeek account anchor', 'info', `Account anchor could not be read${account.error ? `: ${account.error}` : ''}. Auto pairing stays idle until it is available; manual approval still works.`, autoData)
+    }
+
     let loopback = null
     if (this.server && this.port) {
       const host = cfg.host.toLowerCase()
@@ -1022,7 +1061,13 @@ export class MeshService {
     } else {
       addCheck('peer_reachability', 'Peer reachability', 'info', 'No peers are known yet, so end-to-end reachability from another computer has not been verified. Passing local checks proves configuration and local listener health, not that a firewall or AP isolation permits LAN traffic.', { peers: [] })
       addRemediation('peer_reachability', 'Confirm from another computer', [
-        'Configure the same passphrase on another computer on this LAN, run lan_mesh action "check_network" there, then use refresh_peers or add_peer here.',
+        ...(account.status === 'ready' && cfg.autoPair === 'account'
+          ? [
+            `Both computers are expected to share account anchor ${anchorLabel(account.anchor)}: upgrade the peer to v0.3.3, sign into the same DeepSeek account, and keep DSH running — pairing completes without a click once it listens on TCP ${tcpPort}.`,
+            'If it never appears, run lan_mesh action "check_network" on that computer: "signed-out" or a different anchor label means auto pairing stays manual there.',
+          ]
+          : ['Sign into the same DeepSeek account on both computers (or set a shared passphrase) so they can pair automatically.']),
+        'Otherwise configure the same passphrase on another computer on this LAN, run lan_mesh action "check_network" there, then use refresh_peers or add_peer here.',
         'A peer marked online is the strongest functional confirmation that the OS firewall and LAN path allow encrypted traffic.',
       ])
     }
@@ -1062,6 +1107,14 @@ export class MeshService {
           localNetworkPrivacy: firewallResult?.localNetworkPrivacy ?? 'unverifiable',
           confirmedByPeerReachability: onlinePeers.length > 0,
         },
+        autoPair: {
+          policy: cfg.autoPair,
+          enabled: this.pairing.autoPair,
+          anchored: account.status === 'ready',
+          accountLabel: anchorLabel(account.anchor),
+          privateOnly: true,
+          pausedUntil: this.autoPairPausedUntil || null,
+        },
       },
     }
   }
@@ -1074,7 +1127,39 @@ export class MeshService {
 
   async requestPairing(ref) {
     await this.init()
+    await this.pairing.refreshAccount().catch(() => {})
     return this.pairing.request(ref)
+  }
+
+  /**
+   * Turn same-account auto pairing on or off at runtime. An off switch is
+   * sticky for the session; an optional window restores the configured policy.
+   */
+  setAutoPair(enabled, minutes) {
+    if (this.autoPairTimer) {
+      clearTimeout(this.autoPairTimer)
+      this.autoPairTimer = null
+    }
+    this.pairing.autoPair = Boolean(enabled)
+    if (!enabled) {
+      this.autoPairPausedUntil = null
+    } else if (Number.isFinite(minutes) && minutes > 0) {
+      const span = Math.min(Math.max(minutes, 1), 720) * 60_000
+      this.autoPairPausedUntil = Date.now() + span
+      this.autoPairTimer = setTimeout(() => {
+        this.autoPairTimer = null
+        this.autoPairPausedUntil = null
+        this.pairing.autoPair = this.config.autoPair === 'account'
+      }, span)
+      this.autoPairTimer.unref?.()
+    } else {
+      this.autoPairPausedUntil = null
+    }
+    return {
+      autoPair: this.pairing.autoPair ? 'account' : 'off',
+      configured: this.config.autoPair,
+      pausedUntil: this.autoPairPausedUntil,
+    }
   }
 
   async pairingState() {

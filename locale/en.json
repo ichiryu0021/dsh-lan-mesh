@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "LAN Mesh",
-    "description": "Encrypted peer-to-peer collaboration for DeepSeek Harness on one LAN. Any node can share progress, hand work to another computer's agent, continue remote sessions, and collaborate via snapshot handoff or initiator-hosted local Git branches. Same bundle and user-chosen passphrase on every computer; no GitHub or internet relay required. Snapshots exclude Git metadata, dependencies, caches, symlinks, and credential files. Remote agents use the peer's model quota."
+    "description": "Encrypted peer-to-peer collaboration for DeepSeek Harness on one LAN. Any node can share progress, hand work to another computer's agent, continue remote sessions, and collaborate via snapshot handoff or initiator-hosted local Git branches. Computers signed into the same DeepSeek account pair automatically over private-network addresses (pausable in the panel); other accounts still confirm a six-digit code, and approval pairing or an optional shared passphrase remain available. Same bundle on every computer; no GitHub or internet relay required. Snapshots exclude Git metadata, dependencies, caches, symlinks, and credential files. Remote agents use the peer's model quota."
   }
 }
