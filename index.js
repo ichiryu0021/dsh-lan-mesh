@@ -387,7 +387,7 @@ async function dispatch(service, args, exec, ctx) {
 
 /** Create the host-only tool and its service. Exported for tests. */
 export function createLanMesh(ctx, config = {}, options = {}) {
-  const service = new MeshService({ ctx, config, version: options.version ?? '0.4.0' })
+  const service = new MeshService({ ctx, config, version: options.version ?? '0.4.1' })
   const tool = {
     name: 'lan_mesh',
     description: [
@@ -430,52 +430,58 @@ async function readUiJson(req) {
 }
 
 function registerPairingUiRoutes(ctx, service) {
-  const webServer = ctx.get?.('webServer')
-  if (!webServer?.register) return
-  const connection = ctx.get?.('connection')
-  const handle = (method, path, operation) => {
-    ctx.effect(() => webServer.register({
-      kind: 'exact',
-      path,
-      handler: async (req, res) => {
-        try {
-          const rejection = connection?.requestRejection?.(req)
-          if (rejection !== undefined) {
-            res.statusCode = rejection
-            res.end()
-            return
+  const register = (webCtx) => {
+    const webServer = webCtx.get?.('webServer') ?? webCtx.webServer
+    if (!webServer?.register) return
+    const handle = (method, path, operation) => {
+      webCtx.effect(() => webServer.register({
+        kind: 'exact',
+        path,
+        handler: async (req, res) => {
+          try {
+            // Resolve per request: `connection` may mount after webServer on a
+            // cold start, and `requestRejection` no longer exists in DSH 0.4.
+            const rejection = webCtx.get?.('connection')?.requestRejection?.(req)
+            if (rejection !== undefined) {
+              res.statusCode = rejection
+              res.end()
+              return
+            }
+            if (req.method !== method) {
+              res.setHeader('allow', method)
+              sendUiJson(res, 405, { ok: false, error: { code: 'method_not_allowed', message: `Use ${method}.` } })
+              return
+            }
+            const body = method === 'POST' ? await readUiJson(req) : {}
+            const value = await operation(body)
+            sendUiJson(res, 200, { ok: true, value })
+          } catch (error) {
+            const code = error?.code ?? 'ui_route_error'
+            const status = code === 'pair_request_not_found' || code === 'pair_not_found' ? 404 : code === 'already_paired' || code === 'pair_identity_changed' ? 409 : 400
+            sendUiJson(res, status, { ok: false, error: { code: String(code), message: error instanceof Error ? error.message : String(error) } })
           }
-          if (req.method !== method) {
-            res.setHeader('allow', method)
-            sendUiJson(res, 405, { ok: false, error: { code: 'method_not_allowed', message: `Use ${method}.` } })
-            return
-          }
-          const body = method === 'POST' ? await readUiJson(req) : {}
-          const value = await operation(body)
-          sendUiJson(res, 200, { ok: true, value })
-        } catch (error) {
-          const code = error?.code ?? 'ui_route_error'
-          const status = code === 'pair_request_not_found' || code === 'pair_not_found' ? 404 : code === 'already_paired' || code === 'pair_identity_changed' ? 409 : 400
-          sendUiJson(res, status, { ok: false, error: { code: String(code), message: error instanceof Error ? error.message : String(error) } })
-        }
-      },
-    }), `lan-mesh: ${method} ${path}`)
+        },
+      }), `lan-mesh: ${method} ${path}`)
+    }
+    handle('GET', '/dsh-lan-mesh/state', async () => service.pairingState())
+    handle('POST', '/dsh-lan-mesh/request', async (body) => service.requestPairing(body.node ?? body.url))
+    handle('POST', '/dsh-lan-mesh/approve', async (body) => {
+      if (typeof body.requestId !== 'string') throw new Error('requestId is required.')
+      return service.approvePairing(body.requestId)
+    })
+    handle('POST', '/dsh-lan-mesh/reject', async (body) => {
+      if (typeof body.requestId !== 'string') throw new Error('requestId is required.')
+      return service.rejectPairing(body.requestId)
+    })
+    handle('POST', '/dsh-lan-mesh/revoke', async (body) => {
+      if (typeof body.nodeId !== 'string') throw new Error('nodeId is required.')
+      return service.revokePairing(body.nodeId)
+    })
+    handle('POST', '/dsh-lan-mesh/auto', async (body) => service.setAutoPair(body?.enabled !== false, body?.minutes))
   }
-  handle('GET', '/dsh-lan-mesh/state', async () => service.pairingState())
-  handle('POST', '/dsh-lan-mesh/request', async (body) => service.requestPairing(body.node ?? body.url))
-  handle('POST', '/dsh-lan-mesh/approve', async (body) => {
-    if (typeof body.requestId !== 'string') throw new Error('requestId is required.')
-    return service.approvePairing(body.requestId)
-  })
-  handle('POST', '/dsh-lan-mesh/reject', async (body) => {
-    if (typeof body.requestId !== 'string') throw new Error('requestId is required.')
-    return service.rejectPairing(body.requestId)
-  })
-  handle('POST', '/dsh-lan-mesh/revoke', async (body) => {
-    if (typeof body.nodeId !== 'string') throw new Error('nodeId is required.')
-    return service.revokePairing(body.nodeId)
-  })
-  handle('POST', '/dsh-lan-mesh/auto', async (body) => service.setAutoPair(body?.enabled !== false, body?.minutes))
+  // The WebServer row can mount after this plugin activates during a cold start.
+  if (typeof ctx.inject === 'function') ctx.inject(['webServer'], register)
+  else register(ctx)
 }
 
 /** Cordis Host plugin entry. */

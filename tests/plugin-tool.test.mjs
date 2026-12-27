@@ -77,3 +77,65 @@ test('Cordis entry registers lan_mesh and its tool actions drive the service', a
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('pairing UI routes wait for a late-mounted webServer on a cold start', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-mesh-cold-start-'))
+  const harness = new FakeHarness(root)
+  const disposers = []
+  harness.tools = { register() { return () => {} } }
+  harness.effect = (factory) => { disposers.push(factory()) }
+  let webServer = null
+  let deferred = null
+  const routes = []
+  harness.inject = (deps, callback) => {
+    assert.deepEqual(deps, ['webServer'])
+    deferred = () => callback({
+      get: (name) => (name === 'webServer' ? webServer : harness.get(name)),
+      effect: harness.effect,
+    })
+  }
+  try {
+    apply(harness, {
+      name: 'Cold Start Node',
+      dataDir: path.join(root, 'data'),
+      workspaceRoot: path.join(root, 'workspaces'),
+      discovery: false,
+      pairing: false,
+      host: '127.0.0.1',
+      port: 0,
+    })
+    assert.equal(typeof deferred, 'function', 'the UI routes wait for webServer')
+    assert.equal(routes.length, 0, 'no route is registered before webServer exists')
+
+    webServer = { register(route) { routes.push(route); return () => {} } }
+    deferred()
+    assert.deepEqual(routes.map((route) => route.path).sort(), [
+      '/dsh-lan-mesh/approve',
+      '/dsh-lan-mesh/auto',
+      '/dsh-lan-mesh/reject',
+      '/dsh-lan-mesh/request',
+      '/dsh-lan-mesh/revoke',
+      '/dsh-lan-mesh/state',
+    ])
+
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const stateRoute = routes.find((route) => route.path === '/dsh-lan-mesh/state')
+    let status = 0
+    let body = ''
+    await stateRoute.handler(
+      { method: 'GET', headers: {} },
+      {
+        writableEnded: false,
+        writeHead(code) { status = code },
+        end(text) { body = text; this.writableEnded = true },
+      },
+    )
+    assert.equal(status, 200)
+    assert.equal(JSON.parse(body).ok, true)
+  } finally {
+    for (const dispose of disposers.reverse()) {
+      if (typeof dispose === 'function') await dispose()
+    }
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

@@ -249,7 +249,7 @@ function normalizeConfig(config = {}) {
 export class MeshService {
   constructor(options) {
     this.ctx = options.ctx
-    this.version = options.version ?? '0.4.0'
+    this.version = options.version ?? '0.4.1'
     this.platform = process.platform
     this.config = normalizeConfig(options.config ?? {})
     this.now = options.now ?? (() => Date.now())
