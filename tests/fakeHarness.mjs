@@ -104,6 +104,15 @@ class FakeWorkspaceRegistry {
     this.workspaces = new Map()
     this.byPath = new Map()
     this.counter = 0
+    /** DSH 0.4 shape: a workspace points at a default environment instead of holding `path`. */
+    this.useEnvironments = false
+    this.environments = {
+      store: new Map(),
+      mainDirectory: (id) => {
+        if (!this.environments.store.has(id)) throw new Error(`Unknown environment ${id}`)
+        return this.environments.store.get(id)
+      },
+    }
   }
 
   async create(targetPath, title) {
@@ -111,11 +120,24 @@ class FakeWorkspaceRegistry {
     const canonical = fs.realpathSync(targetPath)
     const key = process.platform === 'win32' ? canonical.toLowerCase() : canonical
     if (this.byPath.has(key)) return this.byPath.get(key)
-    const workspace = {
-      id: `ws-${++this.counter}`,
-      path: canonical,
-      title: title ?? path.basename(canonical),
-      sessionIds: [],
+    const number = ++this.counter
+    let workspace
+    if (this.useEnvironments) {
+      const environmentId = `env-${number}`
+      this.environments.store.set(environmentId, canonical)
+      workspace = {
+        id: `ws-${number}`,
+        defaultEnvironmentId: environmentId,
+        title: title ?? path.basename(canonical),
+        sessionIds: [],
+      }
+    } else {
+      workspace = {
+        id: `ws-${number}`,
+        path: canonical,
+        title: title ?? path.basename(canonical),
+        sessionIds: [],
+      }
     }
     this.workspaces.set(workspace.id, workspace)
     this.byPath.set(key, workspace)

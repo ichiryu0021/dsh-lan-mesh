@@ -1,6 +1,6 @@
 {
   "name": "dsh-lan-mesh",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "type": "module",
   "description": "Encrypted LAN collaboration for DeepSeek Harness: same-account auto pairing, peer discovery, shared progress, workspace handoff to remote agents, and initiator-hosted Git branches.",
   "keywords": [
@@ -39,7 +39,7 @@
     "test": "node --test tests/*.test.mjs"
   },
   "engines": {
-    "dsh": "^0.3.0-rc.4"
+    "dsh": "^0.3.0-rc.4 || ^0.4.0-rc.1"
   },
   "dsh": {
     "bundle": {

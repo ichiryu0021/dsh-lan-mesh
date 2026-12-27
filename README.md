@@ -1,6 +1,8 @@
 # LAN Mesh · 局域网协作网
 
-DeepSeek Harness（DSH）的局域网对等协作插件：同一内网的电脑可加密互通，共享任务进度、查看/继续远端会话，把项目交给另一台电脑的智能体续作。支持**免口令的设备批准配对**、**登录同一 DeepSeek 账号自动配对（v0.3.3+）**、**快照交接**和**发起方本机托管的 Git 协作**。适配 DSH `0.3.0-rc.4`，当前版本 **v0.3.3**。
+DeepSeek Harness（DSH）的局域网对等协作插件：同一内网的电脑可加密互通，共享任务进度、查看/继续远端会话，把项目交给另一台电脑的智能体续作。支持**免口令的设备批准配对**、**登录同一 DeepSeek 账号自动配对（v0.3.3+）**、**快照交接**和**发起方本机托管的 Git 协作**。适配 DSH `0.3.0-rc.4` 至 `0.4.0-rc.1`（`engines.dsh: ^0.3.0-rc.4 || ^0.4.0-rc.1`），当前版本 **v0.4.0**。
+
+> v0.4.0 适配 DSH 0.4.0 的 workspace-environment 变更：DSH 0.4 的 `Workspace` 不再有 `path`，插件改用 `workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)` 读取主目录，同时保留旧版 `workspace.path` 回退，同一份代码兼容 0.3 与 0.4。
 
 ## 特点
 
@@ -35,10 +37,10 @@ dsh plugin --profile desktop add github:ichiryu0021/dsh-lan-mesh
 
 ### 手动 ZIP 安装
 
-1. 下载 [GitHub Release v0.3.3 的 ZIP](https://github.com/ichiryu0021/dsh-lan-mesh/releases/download/v0.3.3/dsh-lan-mesh-0.3.3.zip)（发布前可先 `npm pack` 本仓库，或使用仓库内 `release/` 目录的 ZIP）并解压。
+1. 下载 [GitHub Release v0.4.0 的 ZIP](https://github.com/ichiryu0021/dsh-lan-mesh/releases/download/v0.4.0/dsh-lan-mesh-0.4.0.zip)（发布前可先 `npm pack` 本仓库，或使用仓库内 `release/` 目录的 ZIP）并解压。
 2. 在 DSH 打开 **Plugins → Add plugin**，选择解压出的 `dsh-lan-mesh` 目录（或本仓库目录）。
 3. 防火墙按需允许入站 TCP `47821`、UDP `47822`（仅可信局域网）；macOS 如弹出本地网络/防火墙提示请允许。可先运行 `check_network` 确认。
-4. 也可运行 `npm pack dsh-lan-mesh@0.3.3` 获取 npm 发布包，解压后选择插件目录。
+4. 也可运行 `npm pack dsh-lan-mesh@0.4.0` 获取 npm 发布包，解压后选择插件目录。
 
 Release 页面：https://github.com/ichiryu0021/dsh-lan-mesh/releases/latest
 
@@ -46,7 +48,7 @@ Release 页面：https://github.com/ichiryu0021/dsh-lan-mesh/releases/latest
 
 ### 1. 设备配对（推荐，无需口令）
 
-1. 两端更新到 v0.3.3 后，先看 DSH 左侧边栏底部的 **设备配对**（LAN Mesh）按钮。
+1. 两端更新到 v0.4.0 后，先看 DSH 左侧边栏底部的 **设备配对**（LAN Mesh）按钮。
 2. 在 A 电脑打开面板，在“发现的设备”里找到 B，点 **请求配对**；也可在“按地址配对”输入对方 `http://IP:47821`。
 3. B 电脑会**自动弹出确认窗口**，显示待确认请求、设备名/IP 与 6 位确认码；核对无误后点 **允许**（或拒绝）。A 端会自动完成配对并出现在“已配对设备”。如果手动关闭了弹窗，待确认期间侧边栏按钮会高亮并带数字徽标，可再次点开。
 4. 配对后两端直接使用专属密钥通信，不需要组口令；不再需要时在面板里 **解除配对**。
@@ -56,7 +58,7 @@ Release 页面：https://github.com/ichiryu0021/dsh-lan-mesh/releases/latest
 
 两台电脑**登录同一个 DeepSeek 账号**后，上面第 2、3 步不再需要：
 
-1. 两端都升级到 v0.3.3 并确认已登录同一账号（`check_network` 里 `account_anchor` 显示 `pass`，两端 **账号指纹** 相同）。
+1. 两端都升级到支持同账号配对的版本（v0.3.3+，当前 v0.4.0）并确认已登录同一账号（`check_network` 里 `account_anchor` 显示 `pass`，两端 **账号指纹** 相同）。
 2. 保持 DSH 运行即可。UDP 发现收到同锚点设备后，由 nodeId 较小的一方自动发起配对，另一端自动批准；**两端都会在几秒内出现在“已配对设备”里**，条目带 **自动** 标记。
 3. 手动点 **请求配对** 同样会自动完成，返回结果直接是 `paired` 而不是 `pending`。
 
@@ -167,7 +169,7 @@ Git 模式的提交以标准 Git bundle 通过插件的认证加密 RPC 传输�
 node --test tests/*.test.mjs
 ```
 
-共 42 项测试：41 通过，1 项（Windows 非特权环境创建目录符号链接）跳过。覆盖加密与重放、归档与敏感文件过滤、三方冲突、网络检查、设备批准配对与撤销、自动发现、双向委派与拉回、发起方托管 Git、配对后无共享口令的加密 RPC，以及同账号自动配对：锚点派生与比对不泄露账号 ID、私网地址门控、同账号免点击完成、跨账号仍需确认码、未登录与 `autoPair: off` 回落人工、后台自动发起、解除配对后的抑制与人工解禁、运行时开关、`check_network` 的锚点上报。
+共 44 项测试：43 通过，1 项（Windows 非特权环境创建目录符号链接）跳过。覆盖加密与重放、归档与敏感文件过滤、三方冲突、网络检查、设备批准配对与撤销、自动发现、双向委派与拉回、发起方托管 Git、配对后无共享口令的加密 RPC，以及同账号自动配对：锚点派生与比对不泄露账号 ID、私网地址门控、同账号免点击完成、跨账号仍需确认码、未登录与 `autoPair: off` 回落人工、后台自动发起、解除配对后的抑制与人工解禁、运行时开关、`check_network` 的锚点上报；v0.4.0 另覆盖 DSH 0.4 无 `Workspace.path` 的环境式工作区目录解析，并保留旧版回退。
 
 **向后兼容**：账号标签是配对包里的新增字段，不参与原有身份签名，因此 v0.3.3 与 v0.3.2 仍可互相**手动**配对；只有自动完成需要两端都升级。一端已解除配对的设备，在另一端仍保留旧密钥时按原有语义处理（需先在本机解除或重新允许）。
 

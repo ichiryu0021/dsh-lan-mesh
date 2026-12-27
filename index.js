@@ -387,7 +387,7 @@ async function dispatch(service, args, exec, ctx) {
 
 /** Create the host-only tool and its service. Exported for tests. */
 export function createLanMesh(ctx, config = {}, options = {}) {
-  const service = new MeshService({ ctx, config, version: options.version ?? '0.3.3' })
+  const service = new MeshService({ ctx, config, version: options.version ?? '0.4.0' })
   const tool = {
     name: 'lan_mesh',
     description: [

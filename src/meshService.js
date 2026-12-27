@@ -184,6 +184,22 @@ function summarizePeer(peer, now = Date.now()) {
   }
 }
 
+/**
+ * Read a workspace's main directory across the DSH 0.4 workspace-environment
+ * change. 0.4 replaced `Workspace.path` with a default environment whose
+ * resources hold the directories; older hosts still expose `workspace.path`.
+ */
+export function workspaceDirectory(workspace, registry, fallback) {
+  const environments = registry?.environments
+  if (typeof workspace?.defaultEnvironmentId === 'string' && typeof environments?.mainDirectory === 'function') {
+    try {
+      const directory = environments.mainDirectory(workspace.defaultEnvironmentId)
+      if (typeof directory === 'string' && directory) return directory
+    } catch {}
+  }
+  return typeof workspace?.path === 'string' && workspace.path ? workspace.path : fallback
+}
+
 function normalizeConfig(config = {}) {
   const dshHome = path.resolve(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'))
   const dataDir = typeof config.dataDir === 'string' && config.dataDir.trim()
@@ -233,7 +249,7 @@ function normalizeConfig(config = {}) {
 export class MeshService {
   constructor(options) {
     this.ctx = options.ctx
-    this.version = options.version ?? '0.3.3'
+    this.version = options.version ?? '0.4.0'
     this.platform = process.platform
     this.config = normalizeConfig(options.config ?? {})
     this.now = options.now ?? (() => Date.now())
@@ -1063,7 +1079,7 @@ export class MeshService {
       addRemediation('peer_reachability', 'Confirm from another computer', [
         ...(account.status === 'ready' && cfg.autoPair === 'account'
           ? [
-            `Both computers are expected to share account anchor ${anchorLabel(account.anchor)}: upgrade the peer to v0.3.3, sign into the same DeepSeek account, and keep DSH running — pairing completes without a click once it listens on TCP ${tcpPort}.`,
+            `Both computers are expected to share account anchor ${anchorLabel(account.anchor)}: upgrade the peer to v0.4.0 or newer, sign into the same DeepSeek account, and keep DSH running — pairing completes without a click once it listens on TCP ${tcpPort}.`,
             'If it never appears, run lan_mesh action "check_network" on that computer: "signed-out" or a different anchor label means auto pairing stays manual there.',
           ]
           : ['Sign into the same DeepSeek account on both computers (or set a shared passphrase) so they can pair automatically.']),
@@ -1943,7 +1959,7 @@ export class MeshService {
       originNodeId,
       originName: cleanName(params.originName, 'Peer'),
       name,
-      targetPath: workspace.path ?? targetPath,
+      targetPath: workspaceDirectory(workspace, registry, targetPath),
       workspaceId: workspace.id,
       baseline: applied.newBaseline,
       createdAt: project?.createdAt ?? now,
